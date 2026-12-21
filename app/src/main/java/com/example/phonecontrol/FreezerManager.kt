@@ -99,7 +99,7 @@ object FreezerManager {
         isManualUserAction: Boolean = false
     ) {
         val (pkg, userId) = parsePackageKey(packageName)
-        if (pkg.isBlank() || (userId == 0 && pkg == context.packageName)) return
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0 || (userId == 0 && pkg == context.packageName)) return
 
         // 🛡️ CRITICAL LAUNCH GRACE IMMUNITY:
         if (!isManualUserAction && (isRecentlyLaunched(packageName, 30000L) || (userId == 0 && isRecentlyLaunched(pkg, 30000L)))) {
@@ -124,8 +124,8 @@ object FreezerManager {
         }
 
         // 🛡️ SMART ACTIVE TASK & FOREGROUND SERVICE GUARD:
-        if (!isManualUserAction && !isExplicitDismiss && !force && !isSpecial && isFgsImmune && RecentTasksManager.hasActiveForegroundTask(pkg)) {
-            Log.d(TAG, "🛡️ Smart FGS Guard: $pkg has FGS immunity & active task -> Freeze BLOCKED!")
+        if (!isManualUserAction && !isExplicitDismiss && !force && !isSpecial && isFgsImmune && RecentTasksManager.hasActiveForegroundTask(packageName)) {
+            Log.d(TAG, "🛡️ Smart FGS Guard: $packageName has FGS immunity & active task -> Freeze BLOCKED!")
             return
         }
 
@@ -141,8 +141,10 @@ object FreezerManager {
             return
         }
 
-        val activeAudio = getActivePlayingAudioPackages(context)
-        if (activeAudio.contains(pkg)) return
+        if (!isManualUserAction) {
+            val activeAudio = getActivePlayingAudioPackages(context)
+            if (activeAudio.contains(pkg)) return
+        }
 
         val qPkg = ShellUtils.shellQuote(pkg)
 
@@ -160,18 +162,23 @@ object FreezerManager {
             """.trimIndent()
             ShellUtils.fastCmd(specialScript)
             kernelFrozenPackages.remove(packageName)
-            kernelFrozenPackages.remove(pkg)
+            if (userId == 0) kernelFrozenPackages.remove(pkg)
             return
         }
 
         // ==========================================
         // ❄️ NORMAL FREEZE: Linux Kernel cgroup v2 Freeze
         // ==========================================
+        val freezeCmd = if (userId == 0) {
+            "am freeze --user 0 --sticky $qPkg 2>/dev/null || am freeze --sticky $qPkg 2>/dev/null"
+        } else {
+            "am freeze --user $userId --sticky $qPkg 2>/dev/null"
+        }
         val normalScript = """
             am set-standby-bucket --user $userId $qPkg restricted 2>/dev/null
             cmd appops set --user $userId $qPkg RUN_IN_BACKGROUND ignore 2>/dev/null
             cmd appops set --user $userId $qPkg RUN_ANY_IN_BACKGROUND ignore 2>/dev/null
-            if am freeze --user $userId --sticky $qPkg 2>/dev/null || am freeze --sticky $qPkg 2>/dev/null; then
+            if $freezeCmd; then
                 echo "FREEZE_SUCCESS"
             else
                 am stop-app --user $userId $qPkg 2>/dev/null || am force-stop --user $userId $qPkg 2>/dev/null
@@ -203,8 +210,8 @@ object FreezerManager {
             val isFgsImmune = isFgsImmunityEnabled(context, entry) || (userId == 0 && isFgsImmunityEnabled(context, pkg))
             val isWhitelisted = if (userId == 0) (allSafeApps.contains(entry) || allSafeApps.contains(pkg)) else allSafeApps.contains(entry)
             if (!isManualUserAction && !force && isWhitelisted) return@filter false
-            if (activeAudio.contains(pkg)) return@filter false
-            if (!isSpecial && isFgsImmune && RecentTasksManager.hasActiveForegroundTask(pkg)) return@filter false
+            if (!isManualUserAction && activeAudio.contains(pkg)) return@filter false
+            if (!isSpecial && isFgsImmune && RecentTasksManager.hasActiveForegroundTask(entry)) return@filter false
             if (currentFocus.isNotBlank() && isAppCurrentlyVisible(entry)) return@filter false
             if (!isManualUserAction && (isRecentlyLaunched(entry, 30000L) || (userId == 0 && isRecentlyLaunched(pkg, 30000L)))) return@filter false
             if (!isManualUserAction && !force && isAppActiveSession(entry)) return@filter false
@@ -274,7 +281,7 @@ object FreezerManager {
 
             val isSpecial = specialApps.contains(pkg)
             val isFgsImmune = isFgsImmunityEnabled(context, pkg)
-            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(realPkg) else false
+            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(pkg) else false
             if (!currentRecents.contains(pkg) && pkg != currentForeground && !isAppCurrentlyVisible(pkg) && (!isDownloading)) {
                 toFreeze.add(pkg)
             }
@@ -294,7 +301,7 @@ object FreezerManager {
 
             val isSpecial = specialApps.contains(pkg)
             val isFgsImmune = isFgsImmunityEnabled(context, pkg)
-            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(realPkg) else false
+            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(pkg) else false
             if (pkg != currentForeground && !currentRecents.contains(pkg) && !isAppCurrentlyVisible(pkg) && (!isDownloading)) {
                 toFreeze.add(pkg)
             }
@@ -315,7 +322,7 @@ object FreezerManager {
             val isWhitelisted = if (userId == 0) (allSafeApps.contains(pkg) || allSafeApps.contains(realPkg)) else allSafeApps.contains(pkg)
             val isSpecial = specialApps.contains(pkg)
             val isFgsImmune = isFgsImmunityEnabled(context, pkg)
-            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(realPkg) else false
+            val isDownloading = if (!isSpecial && isFgsImmune) RecentTasksManager.hasActiveForegroundTask(pkg) else false
             if (allConfigured.contains(pkg) && !isWhitelisted && !activeAudio.contains(realPkg) && (!isDownloading)) {
                 Log.d(TAG, "❄️ Recents Dismissed / Background Idle -> Freeze for $pkg (special=$isSpecial)")
                 freezeApp(context, pkg, force = true, isExplicitDismiss = true)
@@ -339,13 +346,20 @@ object FreezerManager {
         }
 
         val pm = context.packageManager
-        val actuallySuspended = standardApps.filter { pkg ->
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    pm.isPackageSuspended(pkg)
-                } else false
-            } catch (_: Exception) {
-                false
+        val actuallySuspended = standardApps.mapNotNull { entry ->
+            val (realPkg, userId) = parsePackageKey(entry)
+            if (!ShellUtils.isValidPackageName(realPkg) || userId < 0) return@mapNotNull null
+            if (userId == 0) {
+                val suspended = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        pm.isPackageSuspended(realPkg)
+                    } else false
+                } catch (_: Exception) {
+                    false
+                }
+                if (suspended) Pair(realPkg, userId) else null
+            } else {
+                Pair(realPkg, userId)
             }
         }
 
@@ -354,9 +368,16 @@ object FreezerManager {
             return
         }
 
-        val pkgList = actuallySuspended.joinToString(" ") { ShellUtils.shellQuote(it) }
+        val cmd = actuallySuspended.joinToString("\n") { (realPkg, userId) ->
+            val qPkg = ShellUtils.shellQuote(realPkg)
+            if (userId == 0) {
+                "cmd package unsuspend --user 0 $qPkg 2>/dev/null; pm unsuspend $qPkg 2>/dev/null"
+            } else {
+                "cmd package unsuspend --user $userId $qPkg 2>/dev/null"
+            }
+        }
         freezerExecutor.execute {
-            ShellUtils.fastCmd("for p in $pkgList; do cmd package unsuspend --user 0 \$p 2>/dev/null; pm unsuspend \$p 2>/dev/null; done")
+            ShellUtils.fastCmd(cmd)
             prefs.edit().putBoolean("legacy_suspended_cleaned_v2", true).apply()
         }
     }
@@ -498,6 +519,19 @@ object FreezerManager {
         }.toSet()
     }
 
+    private fun buildExactPidContScript(qPkg: String, userId: Int): String {
+        val uidMin = userId * 100000
+        val uidMax = (userId + 1) * 100000
+        return """
+            for p in ${'$'}(pidof $qPkg 2>/dev/null); do
+                p_uid=${'$'}(awk '/^Uid:/ {print ${'$'}2; exit}' /proc/${'$'}p/status 2>/dev/null)
+                if [ -n "${'$'}p_uid" ] && [ "${'$'}p_uid" -ge $uidMin ] && [ "${'$'}p_uid" -lt $uidMax ]; then
+                    kill -CONT ${'$'}p 2>/dev/null
+                fi
+            done
+        """.trimIndent()
+    }
+
     /**
      * Resumes an app instantly on open.
      * Special Freeze: Unsuspends package in PM.
@@ -505,9 +539,10 @@ object FreezerManager {
      */
     fun unfreezeApp(context: Context? = null, packageName: String) {
         if (packageName.isBlank()) return
-        kernelFrozenPackages.remove(packageName)
         val (pkg, userId) = parsePackageKey(packageName)
-        kernelFrozenPackages.remove(pkg)
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return
+        kernelFrozenPackages.remove(packageName)
+        if (userId == 0) kernelFrozenPackages.remove(pkg)
         val qPkg = ShellUtils.shellQuote(pkg)
         val isSpecial = if (context != null) (isSpecialFreeze(context, packageName) || (userId == 0 && isSpecialFreeze(context, pkg))) else false
 
@@ -520,16 +555,14 @@ object FreezerManager {
                 am set-standby-bucket --user $userId $qPkg active 2>/dev/null
             """.trimIndent()
         } else {
+            val unfreezeCmd = if (userId == 0) {
+                "am unfreeze --user 0 --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null"
+            } else {
+                "am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --user $userId $qPkg 2>/dev/null"
+            }
             """
-                am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null
-                am unfreeze --user $userId $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null
-                pids=${'$'}(pgrep -f "^$pkg" 2>/dev/null || pidof "$pkg" 2>/dev/null)
-                if [ -n "${'$'}pids" ]; then
-                    for p in ${'$'}pids; do
-                        kill -CONT ${'$'}p 2>/dev/null
-                        echo 0 > /proc/${'$'}p/oom_score_adj 2>/dev/null
-                    done
-                fi
+                $unfreezeCmd
+                ${buildExactPidContScript(qPkg, userId)}
                 cmd appops set --user $userId $qPkg RUN_IN_BACKGROUND allow 2>/dev/null
                 cmd appops set --user $userId $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null
                 am set-standby-bucket --user $userId $qPkg active 2>/dev/null
@@ -548,28 +581,33 @@ object FreezerManager {
     fun unfreezeMultipleApps(context: Context? = null, packages: Collection<String>) {
         if (packages.isEmpty()) return
         for (entry in packages) {
+            val (barePkg, userId) = parsePackageKey(entry)
             kernelFrozenPackages.remove(entry)
-            val (barePkg, _) = parsePackageKey(entry)
-            kernelFrozenPackages.remove(barePkg)
+            if (userId == 0) kernelFrozenPackages.remove(barePkg)
         }
         val specialApps = if (context != null) getSpecialFreezeApps(context) else emptySet()
 
         val script = buildString {
             for (entry in packages) {
                 val (pkg, userId) = parsePackageKey(entry)
+                if (!ShellUtils.isValidPackageName(pkg) || userId < 0) continue
                 val qPkg = ShellUtils.shellQuote(pkg)
                 val isSpecial = specialApps.contains(entry) || (userId == 0 && specialApps.contains(pkg))
                 if (isSpecial) {
                     appendLine("cmd package unsuspend --user $userId $qPkg 2>/dev/null")
                     appendLine("pm unsuspend --user $userId $qPkg 2>/dev/null")
                 }
-                appendLine("am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null")
+                if (userId == 0) {
+                    appendLine("am unfreeze --user 0 --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null")
+                } else {
+                    appendLine("am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --user $userId $qPkg 2>/dev/null")
+                }
                 appendLine("cmd appops set --user $userId $qPkg RUN_IN_BACKGROUND allow 2>/dev/null")
                 appendLine("cmd appops set --user $userId $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null")
                 appendLine("am set-standby-bucket --user $userId $qPkg active 2>/dev/null")
             }
         }
-        ShellUtils.fastCmd(script)
+        if (script.isNotBlank()) ShellUtils.fastCmd(script)
     }
 
     fun unfreezeMultipleApps(packages: Collection<String>) {
@@ -587,7 +625,7 @@ object FreezerManager {
     fun getRecentPackages(forceRefresh: Boolean = false): Set<String> {
         val pkgs = RecentTasksManager.getLiveRecentPackages(forceRefresh)
         if (pkgs.isNotEmpty()) {
-            activeSessionApps.retainAll(pkgs)
+            activeSessionApps.retainAll { p -> pkgs.contains(p) || isRecentlyLaunched(p, 30000L) }
         }
         return pkgs
     }
@@ -615,17 +653,12 @@ object FreezerManager {
                 done
             """.trimIndent()
             val out = ShellUtils.fastCmdResult(script, 1500)
+            if (out.isBlank() || out.startsWith("ERROR:")) return activePlaying
             for (line in out.lineSequence()) {
                 val pkg = line.trim()
                 if (pkg.isNotBlank() && !ignoredAudioPkgs.contains(pkg)) {
                     activePlaying.add(pkg)
                 }
-            }
-
-            // Fallback: Also check all active media session packages
-            if (activePlaying.isEmpty()) {
-                val allSessions = ShellUtils.fastCmdResult("dumpsys media_session | grep 'package=' | cut -d '=' -f2 2>/dev/null", 1000)
-                activePlaying.addAll(allSessions.lineSequence().map { it.trim() }.filter { it.isNotBlank() && !ignoredAudioPkgs.contains(it) })
             }
         } catch (e: Exception) {}
         return activePlaying
@@ -647,12 +680,14 @@ object FreezerManager {
      */
     fun isAppCurrentlyVisible(packageName: String): Boolean {
         if (packageName.isBlank()) return false
-        val out = getCurrentlyFocusedWindowInfo()
         val (pkg, userId) = parsePackageKey(packageName)
-        return if (userId != 0) {
-            out.contains("u$userId") && out.contains(pkg)
-        } else {
-            out.contains(pkg) && !out.contains("u999") && !out.contains("u10")
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return false
+        val out = getCurrentlyFocusedWindowInfo()
+        if (out.isBlank() || out.startsWith("ERROR:")) return false
+        val userRegex = Regex("""\bu$userId\b""")
+        val pkgRegex = Regex("""(?:^|[\s/={:])${Regex.escape(pkg)}(?:[/\s},:]|$)""")
+        return out.lineSequence().any { line ->
+            userRegex.containsMatchIn(line) && pkgRegex.containsMatchIn(line)
         }
     }
 
@@ -704,13 +739,17 @@ object FreezerManager {
 
     fun launchApp(context: Context, packageName: String) {
         val (pkg, userId) = parsePackageKey(packageName)
-        if (!ShellUtils.isValidPackageName(pkg)) return
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return
         
         // 1. Instantly register active session & grant 30-second absolute immunity
         registerAppOpen(context, packageName)
-        registerAppOpen(context, pkg)
+        if (userId == 0 && pkg != packageName) {
+            registerAppOpen(context, pkg)
+        }
         kernelFrozenPackages.remove(packageName)
-        kernelFrozenPackages.remove(pkg)
+        if (userId == 0) {
+            kernelFrozenPackages.remove(pkg)
+        }
 
         val qPkg = ShellUtils.shellQuote(pkg)
         val isSpecial = isSpecialFreeze(context, packageName) || (userId == 0 && isSpecialFreeze(context, pkg))
@@ -750,12 +789,17 @@ object FreezerManager {
             val qComp = ShellUtils.shellQuote(componentName)
             "am start -n $qComp -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000"
         } else {
+            val monkeyFallback = if (userId == 0) {
+                "monkey -p $qPkg -c android.intent.category.LAUNCHER 1"
+            } else {
+                "true"
+            }
             """
             comp=${'$'}(cmd package resolve-activity --user $userId --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $qPkg 2>/dev/null | grep -E "^[a-zA-Z0-9_.]+/.*" | tail -n 1)
             if [ -n "${'$'}comp" ] && [ "${'$'}comp" != "No activity found" ]; then
                 am start --user $userId -n "${'$'}comp" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000
             else
-                monkey --user $userId -p $qPkg -c android.intent.category.LAUNCHER 1
+                $monkeyFallback
             fi
             """.trimIndent()
         }
@@ -772,16 +816,14 @@ object FreezerManager {
                 $startCmd
             """.trimIndent()
         } else {
+            val unfreezeCmd = if (userId == 0) {
+                "am unfreeze --user 0 --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null"
+            } else {
+                "am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --user $userId $qPkg 2>/dev/null"
+            }
             """
-                am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null
-                am unfreeze --user $userId $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null
-                pids=${'$'}(pgrep -f "^$pkg" 2>/dev/null || pidof "$pkg" 2>/dev/null)
-                if [ -n "${'$'}pids" ]; then
-                    for p in ${'$'}pids; do
-                        kill -CONT ${'$'}p 2>/dev/null
-                        echo 0 > /proc/${'$'}p/oom_score_adj 2>/dev/null
-                    done
-                fi
+                $unfreezeCmd
+                ${buildExactPidContScript(qPkg, userId)}
                 cmd appops set --user $userId $qPkg RUN_IN_BACKGROUND allow 2>/dev/null
                 cmd appops set --user $userId $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null
                 am set-standby-bucket --user $userId $qPkg active 2>/dev/null
@@ -994,10 +1036,12 @@ object FreezerManager {
      * Halts all threads and wakelocks without killing the service or breaking audio pipelines.
      */
     fun instantFreezeEqualizer(packageName: String) {
-        if (packageName.isBlank()) return
+        val (pkg, userId) = parsePackageKey(packageName)
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return
+        val qPkg = ShellUtils.shellQuote(pkg)
         val script = """
-            am set-standby-bucket "$packageName" restricted 2>/dev/null
-            am stop-app "$packageName" 2>/dev/null || am kill "$packageName" 2>/dev/null
+            am set-standby-bucket --user $userId $qPkg restricted 2>/dev/null
+            am stop-app --user $userId $qPkg 2>/dev/null || am kill --user $userId $qPkg 2>/dev/null
         """.trimIndent()
         ShellUtils.fastCmd(script)
     }
@@ -1007,13 +1051,17 @@ object FreezerManager {
      * Resumes the equalizer instantly from RAM with its audio session completely intact (Zero Audio Dropout).
      */
     fun instantUnfreezeEqualizer(packageName: String) {
-        if (packageName.isBlank()) return
+        val (pkg, userId) = parsePackageKey(packageName)
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return
+        val qPkg = ShellUtils.shellQuote(pkg)
+        val unfreezeCmd = if (userId == 0) {
+            "am unfreeze --user 0 --sticky $qPkg 2>/dev/null || am unfreeze --sticky $qPkg 2>/dev/null || am unfreeze $qPkg 2>/dev/null"
+        } else {
+            "am unfreeze --user $userId --sticky $qPkg 2>/dev/null || am unfreeze --user $userId $qPkg 2>/dev/null"
+        }
         val script = """
-            am unfreeze "$packageName" 2>/dev/null
-            am set-standby-bucket "$packageName" active 2>/dev/null
-            for p in $(pidof "$packageName"); do
-                echo 0 > /proc/${'$'}p/oom_score_adj 2>/dev/null
-            done
+            $unfreezeCmd
+            am set-standby-bucket --user $userId $qPkg active 2>/dev/null
         """.trimIndent()
         ShellUtils.fastCmd(script)
     }
@@ -1023,13 +1071,26 @@ object FreezerManager {
      */
     fun isAppFrozen(packageName: String): Boolean {
         val (pkg, userId) = parsePackageKey(packageName)
-        if (pkg.isBlank()) return false
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return false
         if (kernelFrozenPackages.contains(packageName) || (userId == 0 && kernelFrozenPackages.contains(pkg))) return true
-        val out = ShellUtils.fastCmdResult("dumpsys activity processes --user $userId $pkg 2>/dev/null | grep -iE 'isFrozen=true|freeze=true'", 1000)
-        if (out.isNotBlank() && !out.startsWith("ERROR")) return true
-        val suspended = ShellUtils.fastCmdResult("dumpsys package --user $userId $pkg 2>/dev/null | grep -i 'suspended=true'", 800).trim()
-        if (suspended.isNotBlank() && !suspended.startsWith("ERROR")) return true
-        val bucket = ShellUtils.fastCmdResult("am get-standby-bucket --user $userId $pkg 2>/dev/null", 800).trim()
-        return (!bucket.startsWith("ERROR") && (bucket == "45" || bucket == "restricted" || bucket == "50"))
+        val qPkg = ShellUtils.shellQuote(pkg)
+        val out = ShellUtils.fastCmdResult("dumpsys activity processes --user $userId $qPkg 2>/dev/null | grep -iE 'isFrozen=true|freeze=true'", 1000)
+        if (out.isNotBlank() && !out.startsWith("ERROR:")) return true
+        val userPrefix = "User $userId:"
+        val pkgDump = ShellUtils.runAsRootUntruncated("dumpsys package $qPkg 2>/dev/null | grep -E 'User [0-9]+:|suspended=true'", 1500)
+        if (pkgDump.exitCode == 0 && pkgDump.output.isNotBlank()) {
+            var inTargetUser = false
+            val userHeaderRegex = Regex("""^User \d+:""")
+            for (line in pkgDump.output.lineSequence()) {
+                val trimmed = line.trim()
+                if (userHeaderRegex.containsMatchIn(trimmed)) {
+                    inTargetUser = trimmed.startsWith("$userPrefix ") || trimmed == userPrefix
+                }
+                if (inTargetUser && trimmed.contains("suspended=true", ignoreCase = true)) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }

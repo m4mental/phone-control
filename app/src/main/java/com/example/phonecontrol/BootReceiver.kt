@@ -10,7 +10,9 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == "android.intent.action.QUICKBOOT_POWERON") {
             Log.d("BootReceiver", "Device rebooted. Initializing Phone Control...")
             
+            val pendingResult = goAsync()
             kotlin.concurrent.thread {
+                try {
                 val isRoot = ShellUtils.checkRootStandalone(2000, forceCheck = true)
                 if (!isRoot) {
                     Log.w("BootReceiver", "Root access missing after boot (e.g. OTA update). Updating QS tiles to No Root.")
@@ -20,8 +22,9 @@ class BootReceiver : BroadcastReceiver() {
                 }
 
                 // Aggressive root-level activation
-                ShellUtils.runAsRoot("dumpsys deviceidle whitelist +com.example.phonecontrol; cmd deviceidle whitelist +com.example.phonecontrol 2>/dev/null; am set-standby-bucket com.example.phonecontrol active 2>/dev/null; dumpsys deviceidle unforce 2>/dev/null; settings put global master_sync_enabled 1 2>/dev/null; settings put system power_sleep_tight_activated 0 2>/dev/null")
+                val wlRes = ShellUtils.runAsRoot("dumpsys deviceidle whitelist +com.example.phonecontrol; cmd deviceidle whitelist +com.example.phonecontrol 2>/dev/null; am set-standby-bucket com.example.phonecontrol active 2>/dev/null; dumpsys deviceidle unforce 2>/dev/null; settings put global master_sync_enabled 1 2>/dev/null; settings put system power_sleep_tight_activated 0 2>/dev/null")
                 AppEventService.enableViaRoot(context.packageName)
+                ThermalManager.checkAndRecoverCooldown(context)
 
                 // Enforce comprehensive exemption for protected apps (WhatsApp, GMS, KeyMapper, user whitelist) on boot
                 val allSafeApps = MultitaskingManager.getUserWhitelist(context) + MultitaskingManager.protectedApps
@@ -33,18 +36,20 @@ class BootReceiver : BroadcastReceiver() {
 
                 // 1. Post-Boot Fast Startup Turbo Boost (90 Seconds / 1.5 Minutes)
                 // Persist boot-boost expiry and saved mode in prefs; AutoTweakService handles expiry reconciliation
-                val savedModeKey = prefs.getString("selected_mode", "rbAutomatic") ?: "rbAutomatic"
-                val expiry = System.currentTimeMillis() + 90000L
-                prefs.edit()
-                    .putBoolean("is_post_boot_turbo_active", true)
-                    .putLong("post_boot_turbo_expiry", expiry)
-                    .putString("post_boot_saved_mode", savedModeKey)
-                    .putString("active_ai_label", "AI: Post-Boot Turbo")
-                    .apply()
+                if (!ThermalManager.isCooldownActive) {
+                    val savedModeKey = prefs.getString("selected_mode", "rbAutomatic") ?: "rbAutomatic"
+                    val expiry = System.currentTimeMillis() + 90000L
+                    prefs.edit()
+                        .putBoolean("is_post_boot_turbo_active", true)
+                        .putLong("post_boot_turbo_expiry", expiry)
+                        .putString("post_boot_saved_mode", savedModeKey)
+                        .putString("active_ai_label", "AI: Post-Boot Turbo")
+                        .apply()
 
-                Log.d("BootReceiver", "Post-Boot Turbo Boost active for 90 seconds (persisted expiry: $expiry)...")
-                TweakManager.isPostBootTurboActive = true
-                TweakManager.applyGlobalMode("Performance")
+                    Log.d("BootReceiver", "Post-Boot Turbo Boost active for 90 seconds (persisted expiry: $expiry)...")
+                    TweakManager.isPostBootTurboActive = true
+                    TweakManager.applyGlobalMode("Performance")
+                }
 
                 val isPerfHub = prefs.getBoolean("master_performance_hub_enabled", true)
                 val isSecHub = prefs.getBoolean("master_security_hub_enabled", true)
@@ -159,10 +164,29 @@ class BootReceiver : BroadcastReceiver() {
                 val serviceIntent = Intent(context, AutoTweakService::class.java).apply {
                     putExtra("delayed_start", true)
                 }
+                var serviceStarted = false
                 try {
-                    context.startService(serviceIntent)
+                    if (wlRes.isSuccess) {
+                        context.startService(serviceIntent)
+                        serviceStarted = true
+                    } else {
+                        Log.w("BootReceiver", "DeviceIdle whitelist failed (${wlRes.exitCode}); attempting startService anyway")
+                        context.startService(serviceIntent)
+                        serviceStarted = true
+                    }
                 } catch (e: Exception) {
                     Log.e("BootReceiver", "Failed to start service normally: ${e.message}")
+                }
+                if (!serviceStarted) {
+                    TweakManager.isPostBootTurboActive = false
+                    prefs.edit()
+                        .putBoolean("is_post_boot_turbo_active", false)
+                        .remove("post_boot_turbo_expiry")
+                        .remove("post_boot_saved_mode")
+                        .apply()
+                }
+                } finally {
+                    pendingResult.finish()
                 }
             }
         }

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-path name="extracted_apks" path="PHONE_CONTROL/extracted_apks" />
+    <external-path name="backups" path="PHONE_CONTROL/backups" />
 </paths>

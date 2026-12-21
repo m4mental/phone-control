@@ -53,7 +53,9 @@ object DaemonManager {
                 local pfile="${'$'}1"
                 local pkey="${'$'}2"
                 if [ ! -f "${'$'}pfile" ]; then echo "-1"; return; fi
-                grep "name=\"${'$'}pkey\"" "${'$'}pfile" | sed 's/.*value=\"\(.*\)\".*/\1/'
+                local val
+                val=${'$'}(grep "name=\"${'$'}pkey\"" "${'$'}pfile" | head -n 1 | sed -n 's/.*value="\([^"]*\)".*/\1/p')
+                if [ -z "${'$'}val" ]; then echo "-1"; else echo "${'$'}val"; fi
             }
 
             apply_tower_lock() {
@@ -61,7 +63,7 @@ object DaemonManager {
                     if [ ${'$'}(get_pref_bool "${'$'}TOWER_PREFS" "$PREF_IS_TOWER_LOCKED") -eq 0 ]; then
                         pci=${'$'}(get_pref_int "${'$'}TOWER_PREFS" "locked_pci")
                         earfcn=${'$'}(get_pref_int "${'$'}TOWER_PREFS" "locked_earfcn")
-                        if [ "${'$'}pci" != "-1" ] && [ "${'$'}earfcn" != "-1" ]; then
+                        if [ -n "${'$'}pci" ] && [ -n "${'$'}earfcn" ] && [ "${'$'}pci" != "-1" ] && [ "${'$'}earfcn" != "-1" ]; then
                             echo "Applying Tower Lock: EARFCN ${'$'}earfcn, PCI ${'$'}pci" >> "${'$'}LOG"
                             echo -e "AT+ECELL=1,${'$'}earfcn,${'$'}pci\r\n" > /dev/radio/pttycmd1
                         fi
@@ -91,8 +93,10 @@ object DaemonManager {
                 fi
             }
 
-            # 1. TCP BBR Persistence
-            sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+            # 1. TCP BBR Persistence (gated by network_tcp_tweaks pref)
+            if [ ${'$'}(get_pref_bool "${'$'}PREFS" "network_tcp_tweaks") -eq 0 ]; then
+                sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+            fi
 
             # 2. Automated FSTRIM (Runs once a week)
             NOW=${'$'}(date +%s)
@@ -119,8 +123,15 @@ object DaemonManager {
                 fi
                 apply_5g_antisleep
                 
-                # Check for SIM/Network resets and re-apply TCP BBR
-                sysctl net.ipv4.tcp_congestion_control | grep -v bbr >/dev/null && sysctl -w net.ipv4.tcp_congestion_control=bbr
+                # Check for SIM/Network resets and re-apply TCP BBR only if enabled
+                if [ ${'$'}(get_pref_bool "${'$'}PREFS" "network_tcp_tweaks") -eq 0 ]; then
+                    sysctl net.ipv4.tcp_congestion_control | grep -v bbr >/dev/null && sysctl -w net.ipv4.tcp_congestion_control=bbr
+                fi
+
+                # Cap daemon.log size to avoid unbounded growth
+                if [ -f "${'$'}LOG" ] && [ ${'$'}(wc -l < "${'$'}LOG" 2>/dev/null || echo 0) -gt 200 ]; then
+                    tail -n 100 "${'$'}LOG" > "${'$'}{LOG}.tmp" && mv "${'$'}{LOG}.tmp" "${'$'}LOG"
+                fi
 
                 # 4. Automated Night Deep Clean (Runs once per day at 03:00 AM)
                 CUR_HR=${'$'}(date +%H)
@@ -146,7 +157,7 @@ object DaemonManager {
                 Log.e("DaemonManager", "chmod 700 failed with exit code ${chmodRes.exitCode}: ${chmodRes.output}")
                 return
             }
-            val launchRes = ShellUtils.runAsRoot("sh -c '(${ShellUtils.shellQuote(daemonFile.absolutePath)} >/dev/null 2>&1 &)'")
+            val launchRes = ShellUtils.runAsRoot("nohup ${ShellUtils.shellQuote(daemonFile.absolutePath)} </dev/null >/dev/null 2>&1 &")
             if (launchRes.exitCode != 0) {
                 Log.e("DaemonManager", "Daemon launch failed with exit code ${launchRes.exitCode}: ${launchRes.output}")
                 return

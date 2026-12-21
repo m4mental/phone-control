@@ -503,21 +503,31 @@ object PackageInstallerManager {
                 var hasDirectManifest = false
                 var modulePropText: String? = null
                 var moduleIconDrawable: Drawable? = null
+                val totalBytesCounter = longArrayOf(0L)
+                var entryCount = 0
                 try {
                     openPackageStream(context, uri)?.use { stream ->
                         ZipInputStream(stream).use { zis ->
                             var entry = zis.nextEntry
                             while (entry != null) {
+                                entryCount++
+                                if (entryCount > 2000) {
+                                    throw java.io.IOException("Archive exceeds maximum entry count")
+                                }
                                 val name = entry.name.lowercase()
                                 val cleanEntryName = entry.name.trimStart('/')
                                 if (!entry.isDirectory) {
                                     if (cleanEntryName.equals("module.prop", ignoreCase = true) ||
                                         (cleanEntryName.endsWith("/module.prop", ignoreCase = true) && cleanEntryName.count { it == '/' } == 1)) {
-                                        modulePropText = zis.bufferedReader(Charsets.UTF_8).readText()
+                                        val propBytes = readStreamBounded(zis, 64L * 1024L)
+                                        if (propBytes != null) {
+                                            modulePropText = String(propBytes, Charsets.UTF_8)
+                                        }
                                     } else if (cleanEntryName.equals("icon.png", ignoreCase = true) ||
                                         (cleanEntryName.endsWith("/icon.png", ignoreCase = true) && cleanEntryName.count { it == '/' } == 1)) {
                                         try {
-                                            val bmp = BitmapFactory.decodeStream(zis)
+                                            val iconBytes = readStreamBounded(zis, 2L * 1024L * 1024L)
+                                            val bmp = if (iconBytes != null) decodeBoundedBitmap(iconBytes, 256) else null
                                             if (bmp != null) {
                                                 moduleIconDrawable = BitmapDrawable(context.resources, bmp)
                                             }
@@ -529,7 +539,13 @@ object PackageInstallerManager {
                                         detectedSplits.add(cleanName)
                                         val out = File(inspectExtractDir, File(entry.name).name)
                                         FileOutputStream(out).use { fos ->
-                                            zis.copyTo(fos)
+                                            copyStreamBounded(
+                                                zis,
+                                                fos,
+                                                maxEntryBytes = 1024L * 1024L * 1024L,
+                                                maxTotalBytes = 2L * 1024L * 1024L * 1024L,
+                                                totalCounter = totalBytesCounter
+                                            )
                                         }
                                     }
                                 }
@@ -903,6 +919,76 @@ object PackageInstallerManager {
         return foundTrackers.toList()
     }
 
+    private fun readStreamBounded(input: java.io.InputStream, maxBytes: Long): ByteArray? {
+        val baos = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return null
+            baos.write(buffer, 0, read)
+        }
+        return baos.toByteArray()
+    }
+
+    private fun copyStreamBounded(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        maxEntryBytes: Long,
+        maxTotalBytes: Long,
+        totalCounter: LongArray
+    ) {
+        val buffer = ByteArray(64 * 1024)
+        var entryBytes = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            entryBytes += read
+            totalCounter[0] += read
+            if (entryBytes > maxEntryBytes || totalCounter[0] > maxTotalBytes) {
+                throw java.io.IOException("Archive exceeds maximum allowed uncompressed size")
+            }
+            output.write(buffer, 0, read)
+        }
+    }
+
+    private fun decodeBoundedBitmap(bytes: ByteArray, maxDim: Int = 256): android.graphics.Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val w = boundsOpts.outWidth
+        val h = boundsOpts.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sampleSize = 1
+        while (w / sampleSize > maxDim * 2 || h / sampleSize > maxDim * 2) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+    }
+
+    private fun isTarArchiveSafe(qArchivePath: String, timeoutMs: Long = 120000): Boolean {
+        val listRes = ShellUtils.runAsRootUntruncated("tar -tzf $qArchivePath", timeoutMs)
+        if (!listRes.isSuccess) return false
+        for (rawLine in listRes.output.lines()) {
+            val entry = rawLine.trim()
+            if (entry.isEmpty()) continue
+            if (entry.startsWith("/") || entry.startsWith("\\")) return false
+            if (entry.split('/', '\\').any { it == ".." }) return false
+        }
+        return true
+    }
+
+    private fun isPackageInstalled(context: Context, pkg: String): Boolean {
+        return try {
+            context.packageManager.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun containsSubarray(haystack: ByteArray, needle: ByteArray): Boolean {
         if (needle.isEmpty() || haystack.size < needle.size) return false
         val max = haystack.size - needle.size
@@ -944,7 +1030,7 @@ object PackageInstallerManager {
             val dataOutput = "$backupDir/data_${System.currentTimeMillis()}.tar.gz"
             if (!ShellUtils.isPathContained(dataOutput, backupDir)) return null
             val qDataOutput = ShellUtils.shellQuote(dataOutput)
-            val tarCmd = "tar -czf $qDataOutput -C $qDataPath . --exclude='cache' --exclude='code_cache'"
+            val tarCmd = "tar --exclude='cache' --exclude='code_cache' -czf $qDataOutput -C $qDataPath ."
             val res = ShellUtils.runAsRoot(tarCmd, 60000)
             if (res.exitCode == 0) {
                 val checkStat = ShellUtils.runAsRoot("test -s $qDataOutput", 5000)
@@ -969,7 +1055,24 @@ object PackageInstallerManager {
             return false
         }
         try {
+            val qBackupPath = ShellUtils.shellQuote(backupPath)
+            if (!isTarArchiveSafe(qBackupPath, 120000)) return false
+
             val qPackageName = ShellUtils.shellQuote(packageName)
+            var uid = try {
+                context.packageManager.getApplicationInfo(packageName, 0).uid
+            } catch (e: Exception) { -1 }
+
+            if (uid <= 0) {
+                val uidOut = ShellUtils.runAsRoot("pm list packages -U $qPackageName 2>/dev/null", 5000).output
+                val match = Regex("uid:(\\d+)").find(uidOut)
+                uid = match?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            }
+
+            if (uid <= 0) {
+                return false
+            }
+
             val dataPath = "/data/data/$packageName"
             val qDataPath = ShellUtils.shellQuote(dataPath)
             ShellUtils.runAsRoot("am force-stop $qPackageName && sync", 10000)
@@ -980,27 +1083,12 @@ object PackageInstallerManager {
             }
 
             // Extract backup
-            val qBackupPath = ShellUtils.shellQuote(backupPath)
             val extractCmd = "tar -xzf $qBackupPath -C $qDataPath"
             val res = ShellUtils.runAsRoot(extractCmd, 60000)
             if (res.exitCode == 0) {
-                // Fix UID & SELinux Context
-                var uid = try {
-                    context.packageManager.getApplicationInfo(packageName, 0).uid
-                } catch (e: Exception) { -1 }
-
-                if (uid <= 0) {
-                    val uidOut = ShellUtils.runAsRoot("pm list packages -U $qPackageName 2>/dev/null", 5000).output
-                    val match = Regex("uid:(\\d+)").find(uidOut)
-                    uid = match?.groupValues?.get(1)?.toIntOrNull() ?: -1
-                }
-
-                if (uid > 0) {
-                    val chownRes = ShellUtils.runAsRoot("chown -R $uid:$uid $qDataPath", 15000)
-                    val selinuxRes = ShellUtils.runAsRoot("restorecon -R $qDataPath", 15000)
-                    return chownRes.exitCode == 0 && selinuxRes.exitCode == 0
-                }
-                return true
+                val chownRes = ShellUtils.runAsRoot("chown -R $uid:$uid $qDataPath", 15000)
+                val selinuxRes = ShellUtils.runAsRoot("restorecon -R $qDataPath", 15000)
+                return chownRes.exitCode == 0 && selinuxRes.exitCode == 0
             }
         } catch (e: Exception) {
             Log.e("PackageInstaller", "Restore app data failed for $packageName", e)
@@ -1321,8 +1409,19 @@ object PackageInstallerManager {
 
             val grantFlag = if (autoGrantPermissions) "-g " else ""
             val dontKillFlag = if (dontKillApp) "--dont-kill " else ""
-            val spoofFlag = if (!installerSource.isNullOrBlank() && installerSource != "none") "-i $installerSource " else ""
-            val userFlag = if (targetUserId == "all") "--user all " else if (targetUserId.isNotBlank() && targetUserId != "current") "--user $targetUserId " else ""
+            if (!installerSource.isNullOrBlank() && installerSource != "none" && !ShellUtils.isValidPackageName(installerSource)) {
+                return InstallResult(false, "Invalid installer source package name", "")
+            }
+            val spoofFlag = if (!installerSource.isNullOrBlank() && installerSource != "none") {
+                "-i ${ShellUtils.shellQuote(installerSource)} "
+            } else ""
+            val numericTargetUser = targetUserId.toIntOrNull()
+            val userFlag = when {
+                targetUserId == "all" -> "--user all "
+                targetUserId.isBlank() || targetUserId == "current" -> ""
+                numericTargetUser != null && numericTargetUser >= 0 -> "--user $numericTargetUser "
+                else -> return InstallResult(false, "Invalid target user ID: $targetUserId", "")
+            }
             val baseInstallFlags = "-r -d -t --bypass-low-target-sdk-block $grantFlag$dontKillFlag$spoofFlag$userFlag"
 
             // 1. Single APK Direct Install
@@ -1363,7 +1462,17 @@ object PackageInstallerManager {
                 if (isSigConflict && installedPkgInfo == null && !effectiveTarget.isNullOrBlank() && ShellUtils.isValidPackageName(effectiveTarget)) {
                     if (forceReinstall) {
                         onProgress("🧹 Ghost signature conflict detected from system cache. Purging leftover across all users...", 70)
-                        purgePackageCompletely(effectiveTarget)
+                        if (!purgePackageCompletely(effectiveTarget)) {
+                            return InstallResult(
+                                success = false,
+                                message = "Failed to purge ghost package ($effectiveTarget). Installation aborted.",
+                                rawOutput = result.output,
+                                conflictPackage = effectiveTarget,
+                                installedPackage = effectiveTarget,
+                                failureTitle = "Cleanup Failed",
+                                failureExplanation = "Could not completely remove residual package '$effectiveTarget' across all users."
+                            )
+                        }
                         onProgress("🔄 Cleanly re-installing requested package...", 85)
                         result = ShellUtils.runAsRoot(cmd, 60000)
                     }
@@ -1398,18 +1507,55 @@ object PackageInstallerManager {
                                 )
                             }
                             onProgress("✅ App data safely backed up: $autoBackupPath", 75)
-                        } else {
+                        } else if (!isSeparateConflictingApp) {
                             onProgress("⚡ Skipping backup (Clean install requested)...", 75)
                         }
 
                         if (isSeparateConflictingApp) {
+                            if (autoBackup && isPackageInstalled(context, conflictPkg!!)) {
+                                onProgress("🛡️ Auto-backing up conflicting app ($conflictPkg)...", 76)
+                                val conflictBackupPath = backupAppData(conflictPkg)
+                                if (conflictBackupPath == null) {
+                                    return InstallResult(
+                                        success = false,
+                                        message = "App data backup failed for conflicting package $conflictPkg. Re-installation stopped to prevent data loss.",
+                                        rawOutput = "Backup failed for $conflictPkg",
+                                        isBackupFailed = true,
+                                        conflictPackage = conflictPkg,
+                                        installedPackage = targetToPurge,
+                                        failureTitle = "Data Backup Failed",
+                                        failureExplanation = "Automatic backup of conflicting app '$conflictPkg' failed. Forced re-installation was stopped to prevent permanent data loss."
+                                    )
+                                }
+                                if (autoBackupPath == null) autoBackupPath = conflictBackupPath
+                            }
                             onProgress("⚠️ Auto-uninstalling conflicting package ($conflictPkg)...", 78)
-                            purgePackageCompletely(conflictPkg!!)
+                            if (!purgePackageCompletely(conflictPkg!!)) {
+                                return InstallResult(
+                                    success = false,
+                                    message = "Failed to uninstall conflicting package ($conflictPkg). Re-installation aborted.",
+                                    rawOutput = result.output,
+                                    conflictPackage = conflictPkg,
+                                    installedPackage = targetToPurge,
+                                    failureTitle = "Uninstall Failed",
+                                    failureExplanation = "Could not completely remove conflicting package '$conflictPkg' across all users."
+                                )
+                            }
                         }
 
                         if (ShellUtils.isValidPackageName(targetToPurge)) {
                             onProgress("⚠️ Auto-uninstalling previous build ($targetToPurge) for $reason...", 80)
-                            purgePackageCompletely(targetToPurge)
+                            if (!purgePackageCompletely(targetToPurge)) {
+                                return InstallResult(
+                                    success = false,
+                                    message = "Failed to uninstall previous build ($targetToPurge). Re-installation aborted.",
+                                    rawOutput = result.output,
+                                    conflictPackage = targetToPurge,
+                                    installedPackage = targetToPurge,
+                                    failureTitle = "Uninstall Failed",
+                                    failureExplanation = "Could not completely remove '$targetToPurge' across all users before re-installing."
+                                )
+                            }
                         }
                         onProgress("🔄 Cleanly re-installing requested package...", 85)
                         result = ShellUtils.runAsRoot(cmd, 60000)
@@ -1430,7 +1576,7 @@ object PackageInstallerManager {
                 }
 
                 onProgress("✅ Installation finished!", 100)
-                val installRes = handleInstallOutput(context, result, stagedInput.absolutePath, isSplit = false, installedPackage = detectedPkg, backupPath = autoBackupPath, incomingCode = incomingCode, installedCode = currentCode)
+                val installRes = handleInstallOutput(context, result, stagedInput.absolutePath, isSplit = false, installedPackage = detectedPkg, backupPath = autoBackupPath, incomingCode = incomingCode, installedCode = currentCode, targetUserId = targetUserId)
                 applyPostInstallOptimizations(installRes, autoGrantPermissions, enableDexOpt, bypassRestrictedSettings, onProgress)
                 return installRes
             }
@@ -1444,17 +1590,29 @@ object PackageInstallerManager {
 
             var bundlePkg: String? = null
             var bundleIncomingCode = incomingCode
+            val totalBytesCounter = longArrayOf(0L)
+            var entryCount = 0
 
             try {
                 openPackageStream(context, uri)?.use { stream ->
                     ZipInputStream(stream).use { zis ->
                         var entry = zis.nextEntry
                         while (entry != null) {
+                            entryCount++
+                            if (entryCount > 2000) {
+                                throw java.io.IOException("Bundle exceeds maximum entry count")
+                            }
                             val entryName = entry.name
                             if (!entry.isDirectory && (entryName.endsWith(".apk", ignoreCase = true) || entryName.endsWith(".obb", ignoreCase = true))) {
                                 val outFile = File(localExtractDir, File(entryName).name)
                                 FileOutputStream(outFile).use { fos ->
-                                    zis.copyTo(fos)
+                                    copyStreamBounded(
+                                        zis,
+                                        fos,
+                                        maxEntryBytes = 3L * 1024L * 1024L * 1024L,
+                                        maxTotalBytes = 4L * 1024L * 1024L * 1024L,
+                                        totalCounter = totalBytesCounter
+                                    )
                                 }
                             }
                             zis.closeEntry()
@@ -1522,6 +1680,22 @@ object PackageInstallerManager {
                 return InstallResult(false, "No APK files found inside the package bundle.", apkFilesOutput)
             }
 
+            // Recompute installed package info & version comparison AFTER extraction using bundlePkg
+            val bundleInstalledPkgInfo = if (!bundlePkg.isNullOrBlank()) {
+                try {
+                    context.packageManager.getPackageInfo(bundlePkg!!, 0)
+                } catch (_: Exception) { null }
+            } else null
+            val bundleCurrentCode = if (bundleInstalledPkgInfo != null) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    bundleInstalledPkgInfo.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    bundleInstalledPkgInfo.versionCode.toLong()
+                }
+            } else 0L
+            val bundleIsVersionLower = bundleIncomingCode > 0 && bundleCurrentCode > 0 && bundleIncomingCode < bundleCurrentCode
+
             // If only 1 APK inside the bundle
             if (apkFiles.size == 1) {
                 onProgress("⚡ Installing single APK from bundle...", 70)
@@ -1534,13 +1708,23 @@ object PackageInstallerManager {
 
                 val isSigConflict = result.output.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) ||
                     result.output.contains("INSTALL_FAILED_SHARED_USER_INCOMPATIBLE", ignoreCase = true)
-                val isDowngrade = result.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isSigConflict && isVersionLower)
+                val isDowngrade = result.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isSigConflict && bundleIsVersionLower)
 
                 // ⚡ Auto-healing for Ghost Packages (Only with explicit user confirmation via forceReinstall)
-                if (isSigConflict && installedPkgInfo == null && singlePkg != "existing package" && ShellUtils.isValidPackageName(singlePkg)) {
+                if (isSigConflict && bundleInstalledPkgInfo == null && singlePkg != "existing package" && ShellUtils.isValidPackageName(singlePkg)) {
                     if (forceReinstall) {
                         onProgress("🧹 Ghost signature conflict detected. Purging leftover across all users...", 75)
-                        purgePackageCompletely(singlePkg)
+                        if (!purgePackageCompletely(singlePkg)) {
+                            return InstallResult(
+                                success = false,
+                                message = "Failed to purge ghost package ($singlePkg). Installation aborted.",
+                                rawOutput = result.output,
+                                conflictPackage = singlePkg,
+                                installedPackage = singlePkg,
+                                failureTitle = "Cleanup Failed",
+                                failureExplanation = "Could not completely remove residual package '$singlePkg' across all users."
+                            )
+                        }
                         onProgress("🔄 Cleanly re-installing package...", 85)
                         result = ShellUtils.runAsRoot(cmd, 60000)
                     }
@@ -1548,13 +1732,13 @@ object PackageInstallerManager {
 
                 val isStillSigConflict = result.output.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) ||
                     result.output.contains("INSTALL_FAILED_SHARED_USER_INCOMPATIBLE", ignoreCase = true)
-                val isStillDowngrade = result.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isStillSigConflict && isVersionLower)
+                val isStillDowngrade = result.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isStillSigConflict && bundleIsVersionLower)
 
                 if (isStillSigConflict || isStillDowngrade) {
                     if (forceReinstall && singlePkg != "existing package") {
                         val reason = if (isStillSigConflict && isStillDowngrade) "signature conflict & downgrade" else if (isStillDowngrade) "downgrade" else "signature conflict"
-                        
-                        if (autoBackup && installedPkgInfo != null) {
+
+                        if (autoBackup && bundleInstalledPkgInfo != null) {
                             onProgress("🛡️ Auto-backing up app data before clean reinstall...", 75)
                             autoBackupPath = backupAppData(singlePkg)
                             if (autoBackupPath == null) {
@@ -1575,13 +1759,21 @@ object PackageInstallerManager {
                         }
 
                         onProgress("⚠️ Auto-uninstalling previous build ($singlePkg) for $reason...", 85)
-                        if (ShellUtils.isValidPackageName(singlePkg)) {
-                            purgePackageCompletely(singlePkg)
+                        if (ShellUtils.isValidPackageName(singlePkg) && !purgePackageCompletely(singlePkg)) {
+                            return InstallResult(
+                                success = false,
+                                message = "Failed to uninstall previous build ($singlePkg). Re-installation aborted.",
+                                rawOutput = result.output,
+                                conflictPackage = singlePkg,
+                                installedPackage = singlePkg,
+                                failureTitle = "Uninstall Failed",
+                                failureExplanation = "Could not completely remove '$singlePkg' across all users before re-installing."
+                            )
                         }
                         onProgress("🔄 Cleanly re-installing package...", 90)
                         result = ShellUtils.runAsRoot(cmd, 60000)
                     } else {
-                        val diag = diagnoseStoppage(result.output, bundleIncomingCode, currentCode)
+                        val diag = diagnoseStoppage(result.output, bundleIncomingCode, bundleCurrentCode)
                         return InstallResult(
                             success = false,
                             message = "${diag.title}: ${diag.explanation}",
@@ -1601,7 +1793,7 @@ object PackageInstallerManager {
                     setupObbFiles(extractDir, finalSinglePkg, onProgress)
                 }
                 onProgress("✅ Installation finished!", 100)
-                val installRes = handleInstallOutput(context, result, apkFiles[0], isSplit = false, installedPackage = finalSinglePkg, backupPath = autoBackupPath, incomingCode = bundleIncomingCode, installedCode = currentCode)
+                val installRes = handleInstallOutput(context, result, apkFiles[0], isSplit = false, installedPackage = finalSinglePkg, backupPath = autoBackupPath, incomingCode = bundleIncomingCode, installedCode = bundleCurrentCode, targetUserId = targetUserId)
                 applyPostInstallOptimizations(installRes, autoGrantPermissions, enableDexOpt, bypassRestrictedSettings, onProgress)
                 return installRes
             }
@@ -1662,27 +1854,38 @@ object PackageInstallerManager {
                 commitResult.output.contains("INSTALL_FAILED_SHARED_USER_INCOMPATIBLE", ignoreCase = true) ||
                 isSplitDupPermConflict ||
                 isSplitProviderConflict
-            val isSplitDowngrade = commitResult.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isSplitSigConflict && isVersionLower)
+            val isSplitDowngrade = commitResult.output.contains("INSTALL_FAILED_VERSION_DOWNGRADE", ignoreCase = true) || (isSplitSigConflict && bundleIsVersionLower)
+            val isSplitSuccess = commitResult.isSuccess && commitResult.output.contains("Success", ignoreCase = true)
 
             val splitTarget = splitPkg ?: splitConflictPkg
 
             // ⚡ Auto-healing for ghost packages in split sessions (Only with explicit user confirmation via forceReinstall)
             var retryNeeded = false
-            if (isSplitSigConflict && installedPkgInfo == null && !splitTarget.isNullOrBlank() && ShellUtils.isValidPackageName(splitTarget)) {
+            if (!isSplitSuccess && isSplitSigConflict && bundleInstalledPkgInfo == null && !splitTarget.isNullOrBlank() && ShellUtils.isValidPackageName(splitTarget)) {
                 if (forceReinstall) {
                     onProgress("🧹 Ghost signature conflict detected in split install. Purging leftover across all users...", 90)
-                    purgePackageCompletely(splitTarget)
+                    if (!purgePackageCompletely(splitTarget)) {
+                        return InstallResult(
+                            success = false,
+                            message = "Failed to purge ghost package ($splitTarget). Installation aborted.",
+                            rawOutput = commitResult.output,
+                            conflictPackage = splitTarget,
+                            installedPackage = splitTarget,
+                            failureTitle = "Cleanup Failed",
+                            failureExplanation = "Could not completely remove residual package '$splitTarget' across all users."
+                        )
+                    }
                     retryNeeded = true
                 }
             }
 
-            if ((forceReinstall || retryNeeded) && (!splitPkg.isNullOrBlank() || !splitConflictPkg.isNullOrBlank())) {
+            if (!isSplitSuccess && ((forceReinstall && (isSplitSigConflict || isSplitDowngrade)) || retryNeeded) && (!splitPkg.isNullOrBlank() || !splitConflictPkg.isNullOrBlank())) {
                 val targetToBackup = if (!splitPkg.isNullOrBlank()) splitPkg else splitConflictPkg!!
                 val isSeparateConflictingApp = (isSplitDupPermConflict || isSplitProviderConflict) &&
                     !splitConflictPkg.isNullOrBlank() && splitConflictPkg != targetToBackup && ShellUtils.isValidPackageName(splitConflictPkg)
                 val reason = if (retryNeeded) "purging leftover ghost package" else if (isSplitDupPermConflict) "duplicate permission conflict (owned by $splitConflictPkg)" else if (isSplitProviderConflict) "provider authority conflict (published by $splitConflictPkg)" else if (isSplitSigConflict && isSplitDowngrade) "signature conflict & downgrade" else if (isSplitDowngrade) "downgrade" else "signature conflict"
-                
-                if (!retryNeeded && autoBackup && !targetToBackup.isNullOrBlank() && installedPkgInfo != null) {
+
+                if (!retryNeeded && autoBackup && !targetToBackup.isNullOrBlank() && bundleInstalledPkgInfo != null) {
                     onProgress("🛡️ Auto-backing up app data before clean reinstall...", 93)
                     autoBackupPath = backupAppData(targetToBackup)
                     if (autoBackupPath == null) {
@@ -1698,18 +1901,55 @@ object PackageInstallerManager {
                         )
                     }
                     onProgress("✅ App data safely backed up: $autoBackupPath", 94)
-                } else {
+                } else if (!isSeparateConflictingApp) {
                     onProgress("⚡ Skipping backup (Clean install requested)...", 94)
                 }
 
                 if (isSeparateConflictingApp) {
+                    if (autoBackup && isPackageInstalled(context, splitConflictPkg!!)) {
+                        onProgress("🛡️ Auto-backing up conflicting app ($splitConflictPkg)...", 94)
+                        val conflictBackupPath = backupAppData(splitConflictPkg)
+                        if (conflictBackupPath == null) {
+                            return InstallResult(
+                                success = false,
+                                message = "App data backup failed for conflicting package $splitConflictPkg. Re-installation stopped to prevent data loss.",
+                                rawOutput = "Backup failed for $splitConflictPkg",
+                                isBackupFailed = true,
+                                conflictPackage = splitConflictPkg,
+                                installedPackage = targetToBackup,
+                                failureTitle = "Data Backup Failed",
+                                failureExplanation = "Automatic backup of conflicting app '$splitConflictPkg' failed. Forced re-installation was stopped to prevent permanent data loss."
+                            )
+                        }
+                        if (autoBackupPath == null) autoBackupPath = conflictBackupPath
+                    }
                     onProgress("⚠️ Auto-uninstalling conflicting package ($splitConflictPkg)...", 94)
-                    purgePackageCompletely(splitConflictPkg!!)
+                    if (!purgePackageCompletely(splitConflictPkg!!)) {
+                        return InstallResult(
+                            success = false,
+                            message = "Failed to uninstall conflicting package ($splitConflictPkg). Re-installation aborted.",
+                            rawOutput = commitResult.output,
+                            conflictPackage = splitConflictPkg,
+                            installedPackage = targetToBackup,
+                            failureTitle = "Uninstall Failed",
+                            failureExplanation = "Could not completely remove conflicting package '$splitConflictPkg' across all users."
+                        )
+                    }
                 }
 
-                if (ShellUtils.isValidPackageName(targetToBackup)) {
+                if (!retryNeeded && ShellUtils.isValidPackageName(targetToBackup)) {
                     onProgress("⚠️ Auto-uninstalling previous build ($targetToBackup) for $reason...", 95)
-                    purgePackageCompletely(targetToBackup)
+                    if (!purgePackageCompletely(targetToBackup)) {
+                        return InstallResult(
+                            success = false,
+                            message = "Failed to uninstall previous build ($targetToBackup). Re-installation aborted.",
+                            rawOutput = commitResult.output,
+                            conflictPackage = targetToBackup,
+                            installedPackage = targetToBackup,
+                            failureTitle = "Uninstall Failed",
+                            failureExplanation = "Could not completely remove '$targetToBackup' across all users before re-installing."
+                        )
+                    }
                 }
                 onProgress("🔄 Re-creating session for clean installation...", 96)
                 val retrySession = ShellUtils.runAsRoot("pm install-create $baseInstallFlags", 20000).output.trim()
@@ -1721,12 +1961,16 @@ object PackageInstallerManager {
                         val qApkPath = ShellUtils.shellQuote(apkPath)
                         val qSName = ShellUtils.shellQuote(sName)
                         val sSize = ShellUtils.runAsRoot("stat -c%s $qApkPath 2>/dev/null || wc -c < $qApkPath", 10000).output.trim().toLongOrNull() ?: sFile.length()
-                        ShellUtils.runAsRoot("pm install-write -S $sSize $retrySessionId $qSName $qApkPath", 60000)
+                        val writeRes = ShellUtils.runAsRoot("pm install-write -S $sSize $retrySessionId $qSName $qApkPath", 60000)
+                        if (!writeRes.isSuccess || writeRes.output.contains("Failure", ignoreCase = true)) {
+                            ShellUtils.runAsRoot("pm install-abandon $retrySessionId 2>/dev/null", 10000)
+                            return InstallResult(false, "Failed writing split ${sFile.name}: ${writeRes.output}", writeRes.output)
+                        }
                     }
                     commitResult = ShellUtils.runAsRoot("pm install-commit $retrySessionId", 60000)
                 }
-            } else if (isSplitSigConflict || isSplitDowngrade) {
-                val diag = diagnoseStoppage(commitResult.output, bundleIncomingCode, currentCode)
+            } else if (!isSplitSuccess && (isSplitSigConflict || isSplitDowngrade)) {
+                val diag = diagnoseStoppage(commitResult.output, bundleIncomingCode, bundleCurrentCode)
                 return InstallResult(
                     success = false,
                     message = "${diag.title}: ${diag.explanation}",
@@ -1746,7 +1990,7 @@ object PackageInstallerManager {
             }
 
             onProgress("✅ Installation finished!", 100)
-            val installRes = handleInstallOutput(context, commitResult, "", isSplit = true, installedPackage = finalSplitPkg, backupPath = autoBackupPath, incomingCode = bundleIncomingCode, installedCode = currentCode)
+            val installRes = handleInstallOutput(context, commitResult, "", isSplit = true, installedPackage = finalSplitPkg, backupPath = autoBackupPath, incomingCode = bundleIncomingCode, installedCode = bundleCurrentCode, targetUserId = targetUserId)
             applyPostInstallOptimizations(installRes, autoGrantPermissions, enableDexOpt, bypassRestrictedSettings, onProgress)
             return installRes
         } catch (e: Exception) {
@@ -1809,7 +2053,8 @@ object PackageInstallerManager {
         installedPackage: String? = null,
         backupPath: String? = null,
         incomingCode: Long = 0L,
-        installedCode: Long = 0L
+        installedCode: Long = 0L,
+        targetUserId: String = "0"
     ): InstallResult {
         val output = result.output.trim()
         val hasSuccessKeyword = output.contains("Success", ignoreCase = true)
@@ -1831,26 +2076,42 @@ object PackageInstallerManager {
             )
         }
 
+        // If pm install reported explicit Success and package identity is unknown, do not fail a valid install.
+        if (installedPackage.isNullOrBlank()) {
+            return InstallResult(
+                success = true,
+                message = "Application installed successfully!",
+                rawOutput = output,
+                installedPackage = installedPackage,
+                backupPath = backupPath
+            )
+        }
+
         // Query the installed package and version after pm install to confirm the result
         var confirmedPkg: android.content.pm.PackageInfo? = null
-        if (!installedPackage.isNullOrBlank() && ShellUtils.isValidPackageName(installedPackage)) {
-            for (retry in 0..2) {
-                try {
-                    confirmedPkg = context.packageManager.getPackageInfo(installedPackage, 0)
-                    if (confirmedPkg != null) break
-                } catch (_: Exception) {
-                    try { Thread.sleep(150) } catch (_: Exception) {}
+        val numericUser = targetUserId.toIntOrNull()?.takeIf { it >= 0 }
+        val isSecondaryOrAllUser = targetUserId == "all" || (numericUser != null && numericUser != 0)
+        if (ShellUtils.isValidPackageName(installedPackage)) {
+            if (!isSecondaryOrAllUser) {
+                for (retry in 0..2) {
+                    try {
+                        confirmedPkg = context.packageManager.getPackageInfo(installedPackage, 0)
+                        if (confirmedPkg != null) break
+                    } catch (_: Exception) {
+                        try { Thread.sleep(150) } catch (_: Exception) {}
+                    }
                 }
             }
 
             if (confirmedPkg == null) {
                 val qPkg = ShellUtils.shellQuote(installedPackage)
-                val pmPathRes = ShellUtils.runAsRoot("pm path $qPkg", 5000)
+                val userArg = if (numericUser != null) "--user $numericUser " else ""
+                val pmPathRes = ShellUtils.runAsRoot("pm path $userArg$qPkg", 5000)
                 if (pmPathRes.exitCode == 0 && pmPathRes.output.contains("package:")) {
-                    val dumpsysRes = ShellUtils.runAsRoot("dumpsys package $qPkg | grep versionCode", 5000).output
+                    val dumpsysRes = ShellUtils.runAsRootUntruncated("dumpsys package $qPkg", 8000).output
                     val verMatch = Regex("versionCode=(\\d+)").find(dumpsysRes)
                     val parsedVer = verMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                    if (incomingCode <= 0 || parsedVer >= incomingCode) {
+                    if (incomingCode <= 0 || parsedVer == 0L || parsedVer >= incomingCode) {
                         return InstallResult(
                             success = true,
                             message = "Application installed successfully!",
@@ -1859,6 +2120,14 @@ object PackageInstallerManager {
                             backupPath = backupPath
                         )
                     }
+                } else if (isSecondaryOrAllUser) {
+                    return InstallResult(
+                        success = true,
+                        message = "Application installed successfully!",
+                        rawOutput = output,
+                        installedPackage = installedPackage,
+                        backupPath = backupPath
+                    )
                 }
             }
         }

@@ -25,6 +25,8 @@ object DynamicPrivacyManager {
     val OP_CAMERA = listOf("CAMERA")
     val OP_MIC = listOf("RECORD_AUDIO")
     val OP_CLIPBOARD = listOf("READ_CLIPBOARD")
+    private val ALLOWED_OP_MODES = setOf("allow", "ignore", "deny", "default", "foreground")
+    private val UID_MODE_STRIP_REGEX = Regex("Uid mode:\\s*[A-Za-z0-9_]+:\\s*[a-z]+", RegexOption.IGNORE_CASE)
 
     // Common sensitive apps: social, messaging, delivery, cab, travel, shopping
     val POPULAR_SENSITIVE_PACKAGES = setOf(
@@ -82,16 +84,28 @@ object DynamicPrivacyManager {
     }
 
     fun isGuardLocation(context: Context): Boolean = getPrefs(context).getBoolean(PREF_GUARD_LOCATION, true)
-    fun setGuardLocation(context: Context, enabled: Boolean) = getPrefs(context).edit().putBoolean(PREF_GUARD_LOCATION, enabled).apply()
+    fun setGuardLocation(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(PREF_GUARD_LOCATION, enabled).apply()
+        if (!enabled) privacyExecutor.execute { unlockOpsAcrossLockedApps(context, OP_LOCATION) }
+    }
 
     fun isGuardCamera(context: Context): Boolean = getPrefs(context).getBoolean(PREF_GUARD_CAMERA, true)
-    fun setGuardCamera(context: Context, enabled: Boolean) = getPrefs(context).edit().putBoolean(PREF_GUARD_CAMERA, enabled).apply()
+    fun setGuardCamera(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(PREF_GUARD_CAMERA, enabled).apply()
+        if (!enabled) privacyExecutor.execute { unlockOpsAcrossLockedApps(context, OP_CAMERA) }
+    }
 
     fun isGuardMic(context: Context): Boolean = getPrefs(context).getBoolean(PREF_GUARD_MIC, true)
-    fun setGuardMic(context: Context, enabled: Boolean) = getPrefs(context).edit().putBoolean(PREF_GUARD_MIC, enabled).apply()
+    fun setGuardMic(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(PREF_GUARD_MIC, enabled).apply()
+        if (!enabled) privacyExecutor.execute { unlockOpsAcrossLockedApps(context, OP_MIC) }
+    }
 
     fun isGuardClipboard(context: Context): Boolean = getPrefs(context).getBoolean(PREF_GUARD_CLIPBOARD, true)
-    fun setGuardClipboard(context: Context, enabled: Boolean) = getPrefs(context).edit().putBoolean(PREF_GUARD_CLIPBOARD, enabled).apply()
+    fun setGuardClipboard(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean(PREF_GUARD_CLIPBOARD, enabled).apply()
+        if (!enabled) privacyExecutor.execute { unlockOpsAcrossLockedApps(context, OP_CLIPBOARD) }
+    }
 
     fun getGuardedPackages(context: Context): Set<String> {
         return getPrefs(context).getStringSet(PREF_GUARDED_PACKAGES, emptySet()) ?: emptySet()
@@ -142,32 +156,116 @@ object DynamicPrivacyManager {
         return ops
     }
 
+    private fun parseAppOpMode(rawLine: String, op: String, isUid: Boolean): String {
+        if (rawLine.isBlank() || rawLine.contains("No operations", ignoreCase = true)) return "default"
+        val regex = if (isUid) {
+            Regex("Uid mode:\\s*${Regex.escape(op)}:\\s*([a-z]+)", RegexOption.IGNORE_CASE)
+        } else {
+            Regex("${Regex.escape(op)}:\\s*([a-z]+)", RegexOption.IGNORE_CASE)
+        }
+        val haystack = if (isUid) rawLine else UID_MODE_STRIP_REGEX.replace(rawLine, "")
+        val match = regex.find(haystack)?.groupValues?.getOrNull(1)?.lowercase()
+        return if (match != null && ALLOWED_OP_MODES.contains(match)) match else "default"
+    }
+
+    private fun snapshotAndLockOps(context: Context, pkgs: Collection<String>, ops: List<String>) {
+        if (pkgs.isEmpty() || ops.isEmpty()) return
+        val prefs = getPrefs(context)
+        val editor = prefs.edit()
+        val sb = StringBuilder()
+
+        for (pkg in pkgs) {
+            if (pkg == context.packageName || !ShellUtils.isValidPackageName(pkg)) continue
+            if (MultitaskingManager.isProtected(pkg, context)) continue
+            val qPkg = ShellUtils.shellQuote(pkg)
+
+            val opsToSnapshot = ops.filter { !prefs.contains("orig_op_${pkg}_$it") }
+            if (opsToSnapshot.isNotEmpty()) {
+                val queryCmd = opsToSnapshot.joinToString("; ") { op ->
+                    "printf '%s=' '$op'; cmd appops get $qPkg $op 2>/dev/null | tr '\\n' ' '; echo ''"
+                }
+                val res = ShellUtils.runAsRoot(queryCmd, 5000)
+                if (res.isSuccess && res.output.isNotBlank()) {
+                    val modeMap = res.output.lineSequence()
+                        .filter { it.contains('=') }
+                        .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+                    for (op in opsToSnapshot) {
+                        val rawLine = modeMap[op].orEmpty()
+                        editor.putString("orig_op_${pkg}_$op", parseAppOpMode(rawLine, op, isUid = false))
+                        editor.putString("orig_uid_op_${pkg}_$op", parseAppOpMode(rawLine, op, isUid = true))
+                    }
+                }
+            }
+
+            for (op in ops) {
+                sb.append("cmd appops set $qPkg $op ignore; cmd appops set --uid $qPkg $op ignore; ")
+            }
+            currentlyLockedApps.add(pkg)
+        }
+        editor.apply()
+        if (sb.isNotEmpty()) {
+            ShellUtils.fastCmd(sb.toString())
+        }
+    }
+
+    private fun restoreAndUnlockOps(context: Context, pkgs: Collection<String>, ops: List<String>, sync: Boolean = false, clearLockedFlag: Boolean = true) {
+        if (pkgs.isEmpty() || ops.isEmpty()) return
+        val prefs = getPrefs(context)
+        val editor = prefs.edit()
+        val sb = StringBuilder()
+
+        for (pkg in pkgs) {
+            if (!ShellUtils.isValidPackageName(pkg)) continue
+            val qPkg = ShellUtils.shellQuote(pkg)
+            for (op in ops) {
+                val savedPkgMode = prefs.getString("orig_op_${pkg}_$op", "default")?.lowercase()
+                val savedUidMode = prefs.getString("orig_uid_op_${pkg}_$op", "default")?.lowercase()
+                val safePkgMode = if (savedPkgMode != null && ALLOWED_OP_MODES.contains(savedPkgMode)) savedPkgMode else "default"
+                val safeUidMode = if (savedUidMode != null && ALLOWED_OP_MODES.contains(savedUidMode)) savedUidMode else "default"
+                sb.append("cmd appops set $qPkg $op $safePkgMode; cmd appops set --uid $qPkg $op $safeUidMode; ")
+                editor.remove("orig_op_${pkg}_$op")
+                editor.remove("orig_uid_op_${pkg}_$op")
+            }
+            if (clearLockedFlag) {
+                currentlyLockedApps.remove(pkg)
+            }
+        }
+        editor.apply()
+        if (sb.isNotEmpty()) {
+            if (sync) {
+                ShellUtils.runAsRoot(sb.toString(), 10000)
+            } else {
+                ShellUtils.fastCmd(sb.toString())
+            }
+        }
+    }
+
+    private fun unlockOpsAcrossLockedApps(context: Context, ops: List<String>) {
+        val targets = currentlyLockedApps.toSet()
+        if (targets.isEmpty()) return
+        val clearAll = getActiveOps(context).isEmpty()
+        restoreAndUnlockOps(context, targets, ops, sync = false, clearLockedFlag = clearAll)
+        Log.d(TAG, "🔓 Unlocked disabled guard ops [${ops.size}] across ${targets.size} locked apps")
+    }
+
     fun lockApp(context: Context, pkg: String) {
         if (!ShellUtils.isValidPackageName(pkg) || pkg == context.packageName) return
         if (MultitaskingManager.isProtected(pkg, context)) return
         val ops = getActiveOps(context)
         if (ops.isEmpty()) return
 
-        val sb = StringBuilder()
-        for (op in ops) {
-            sb.append("cmd appops set $pkg $op ignore; cmd appops set --uid $pkg $op ignore; ")
-        }
-        ShellUtils.fastCmd(sb.toString())
-        currentlyLockedApps.add(pkg)
+        snapshotAndLockOps(context, listOf(pkg), ops)
         Log.d(TAG, "🔒 Locked privacy ops for $pkg [${ops.size} ops]")
     }
 
     fun unlockApp(context: Context, pkg: String) {
         if (!ShellUtils.isValidPackageName(pkg)) return
-        val ops = getActiveOps(context)
+        val prefs = getPrefs(context)
+        val allOps = OP_LOCATION + OP_CAMERA + OP_MIC + OP_CLIPBOARD
+        val ops = (getActiveOps(context) + allOps.filter { prefs.contains("orig_op_${pkg}_$it") }).distinct()
         if (ops.isEmpty()) return
 
-        val sb = StringBuilder()
-        for (op in ops) {
-            sb.append("cmd appops set $pkg $op allow; cmd appops set --uid $pkg $op allow; ")
-        }
-        ShellUtils.fastCmd(sb.toString())
-        currentlyLockedApps.remove(pkg)
+        restoreAndUnlockOps(context, listOf(pkg), ops, sync = false, clearLockedFlag = true)
         Log.d(TAG, "🔓 Unlocked privacy ops for $pkg [${ops.size} ops]")
     }
 
@@ -178,34 +276,18 @@ object DynamicPrivacyManager {
         val ops = getActiveOps(context)
         if (ops.isEmpty()) return
 
-        val sb = StringBuilder()
-        for (pkg in guarded) {
-            if (pkg == context.packageName || !ShellUtils.isValidPackageName(pkg)) continue
-            if (MultitaskingManager.isProtected(pkg, context)) continue
-            for (op in ops) {
-                sb.append("cmd appops set $pkg $op ignore; cmd appops set --uid $pkg $op ignore; ")
-            }
-            currentlyLockedApps.add(pkg)
-        }
-        ShellUtils.fastCmd(sb.toString())
+        snapshotAndLockOps(context, guarded, ops)
         Log.d(TAG, "🔒 Locked all guarded apps (${guarded.size} apps)")
     }
 
-    fun unlockAllGuardedApps(context: Context) {
+    fun unlockAllGuardedApps(context: Context, sync: Boolean = false) {
         val guarded = getGuardedPackages(context) + currentlyLockedApps
         if (guarded.isEmpty()) return
         val ops = OP_LOCATION + OP_CAMERA + OP_MIC + OP_CLIPBOARD
 
-        val sb = StringBuilder()
-        for (pkg in guarded) {
-            if (!ShellUtils.isValidPackageName(pkg)) continue
-            for (op in ops) {
-                sb.append("cmd appops set $pkg $op allow; cmd appops set --uid $pkg $op allow; ")
-            }
-        }
-        ShellUtils.fastCmd(sb.toString())
+        restoreAndUnlockOps(context, guarded, ops, sync = sync, clearLockedFlag = true)
         currentlyLockedApps.clear()
-        Log.d(TAG, "🔓 Restored all guarded apps to allow")
+        Log.d(TAG, "🔓 Restored all guarded apps to saved/default modes")
     }
 
     fun onForegroundAppTransition(context: Context, previousPkg: String, newPkg: String) {

@@ -230,13 +230,19 @@ class SettingsActivity : AppCompatActivity() {
         }
         tvArch.text = "Arch: ${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"}"
 
-        val isRooted = ShellUtils.checkRootStandalone()
-        if (isRooted) {
-            tvRoot.text = "Root: Active"
-            tvRoot.setTextColor(Color.parseColor("#00E676"))
-        } else {
-            tvRoot.text = "Root: Non-Root"
-            tvRoot.setTextColor(Color.parseColor("#FF5252"))
+        tvRoot.text = "Root: Checking..."
+        thread {
+            val isRooted = ShellUtils.checkRootStandalone()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isRooted) {
+                    tvRoot.text = "Root: Active"
+                    tvRoot.setTextColor(Color.parseColor("#00E676"))
+                } else {
+                    tvRoot.text = "Root: Non-Root"
+                    tvRoot.setTextColor(Color.parseColor("#FF5252"))
+                }
+            }
         }
 
         btnCheckUpdates?.setOnClickListener {
@@ -266,6 +272,7 @@ class SettingsActivity : AppCompatActivity() {
 
                 if (!success || responseBody.isBlank()) {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         btnCheck.isEnabled = true
                         btnCheck.text = "⚡ Check for Updates"
                         AlertDialog.Builder(this@SettingsActivity)
@@ -310,6 +317,7 @@ class SettingsActivity : AppCompatActivity() {
                 val cleanCurrent = currentVersion.removePrefix("v").trim()
 
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     btnCheck.isEnabled = true
                     btnCheck.text = "⚡ Check for Updates"
 
@@ -330,6 +338,7 @@ class SettingsActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     btnCheck.isEnabled = true
                     btnCheck.text = "⚡ Check for Updates"
                     Toast.makeText(this@SettingsActivity, "Check failed: ${e.message}", Toast.LENGTH_LONG).show()
@@ -418,7 +427,8 @@ class SettingsActivity : AppCompatActivity() {
 
             if (!ShellUtils.isPathContained(destination.absolutePath, cacheDir.absolutePath)) {
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Security Error")
                         .setMessage("Illegal file path detected: Update file must be contained within the cache directory.")
@@ -437,7 +447,8 @@ class SettingsActivity : AppCompatActivity() {
 
             if (!downloadSuccess) {
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Download Failed")
                         .setMessage("Root download failed: $downloadError\n\nWould you like to download directly via your browser?")
@@ -469,7 +480,8 @@ class SettingsActivity : AppCompatActivity() {
             if (archiveInfo == null) {
                 destination.delete()
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Invalid Update Package")
                         .setMessage("Could not parse the downloaded APK file. The archive may be corrupt or invalid.")
@@ -482,7 +494,8 @@ class SettingsActivity : AppCompatActivity() {
             if (archiveInfo.packageName != packageName) {
                 destination.delete()
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Package Verification Failed")
                         .setMessage("Downloaded update package name ('${archiveInfo.packageName}') does not match expected application ('$packageName'). Installation aborted.")
@@ -524,7 +537,8 @@ class SettingsActivity : AppCompatActivity() {
             if (!signaturesMatch) {
                 destination.delete()
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Signature Mismatch")
                         .setMessage("Downloaded update is signed with an untrusted or mismatched certificate. To protect device security, installation was blocked.")
@@ -553,7 +567,8 @@ class SettingsActivity : AppCompatActivity() {
             if (incomingCode <= installedCode) {
                 destination.delete()
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("Version Downgrade Blocked")
                         .setMessage("Downloaded update version (code $incomingCode) is not higher than the currently installed version (code $installedCode). Installation aborted.")
@@ -564,6 +579,7 @@ class SettingsActivity : AppCompatActivity() {
             }
 
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 progressDialog.setTitle("⚡ Root Installing Update")
                 progressDialog.setMessage("Invoking Universal Root Package Installer...")
             }
@@ -576,12 +592,14 @@ class SettingsActivity : AppCompatActivity() {
                 autoBackup = true
             ) { progressText, _ ->
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     progressDialog.setMessage(progressText)
                 }
             }
 
             runOnUiThread {
-                progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { if (progressDialog.isShowing) progressDialog.dismiss() } catch (_: Exception) {}
                 if (installResult.success) {
                     AlertDialog.Builder(this@SettingsActivity)
                         .setTitle("✅ Update Successful")
@@ -708,6 +726,7 @@ class SettingsActivity : AppCompatActivity() {
                         ""
                     }
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         refreshUi(isChecked)
                         if (isChecked && newCmd.isNotBlank()) {
                             val clipboard = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -777,6 +796,7 @@ class SettingsActivity : AppCompatActivity() {
                         thread {
                             WirelessAdbManager.setPort(this@SettingsActivity, portNum)
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 refreshUi(WirelessAdbManager.isEnabled(this@SettingsActivity))
                                 Toast.makeText(this@SettingsActivity, "⚡ Wireless ADB Port set to $portNum", Toast.LENGTH_SHORT).show()
                             }
@@ -789,6 +809,7 @@ class SettingsActivity : AppCompatActivity() {
                     thread {
                         WirelessAdbManager.setPort(this@SettingsActivity, WirelessAdbManager.DEFAULT_ADB_PORT)
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             refreshUi(WirelessAdbManager.isEnabled(this@SettingsActivity))
                             Toast.makeText(this@SettingsActivity, "⚡ Reset to default port 5555", Toast.LENGTH_SHORT).show()
                         }
@@ -824,7 +845,7 @@ class SettingsActivity : AppCompatActivity() {
             val isRootGranted = rootRes.exitCode == 0
 
             runOnUiThread {
-                if (isFinishing) return@runOnUiThread
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 tvDiagRoot.text = if (isRootGranted) "Root: Granted (Active)" else "Root: Denied"
                 tvDiagRoot.setTextColor(if (isRootGranted) Color.parseColor("#00E676") else Color.RED)
                 
@@ -894,6 +915,7 @@ class SettingsActivity : AppCompatActivity() {
         thread {
             val json = BackupManager.generateBackupJson(this)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (json != null) {
                     val sendIntent = Intent().apply {
                         action = Intent.ACTION_SEND
@@ -1388,8 +1410,28 @@ class SettingsActivity : AppCompatActivity() {
                     ShellUtils.fastCmd("setprop net.dns2 \"\" 2>/dev/null")
                 }
                 "firewall_enabled" -> {
-                    ShellUtils.runAsRoot("iptables -F OUTPUT 2>/dev/null")
-                    getSharedPreferences("firewall_prefs", MODE_PRIVATE).edit().clear().apply()
+                    val fwPrefs = getSharedPreferences(FirewallManager.PREFS_NAME, MODE_PRIVATE)
+                    val uidsToClear = mutableSetOf<Int>()
+                    for (key in FirewallManager.getBlockedPackages(this)) {
+                        val (pkg, userId) = if (key.contains(":")) {
+                            val parts = key.split(":")
+                            Pair(parts[0], parts.getOrNull(1)?.toIntOrNull() ?: 0)
+                        } else {
+                            Pair(key, 0)
+                        }
+                        val uid = fwPrefs.getInt("uid_$key", if (userId == 0) fwPrefs.getInt("uid_$pkg", -1) else -1)
+                        if (uid > 0) uidsToClear.add(uid)
+                    }
+                    for ((k, v) in fwPrefs.all) {
+                        if (k.startsWith("uid_") && v is Int && v > 0) {
+                            uidsToClear.add(v)
+                        }
+                    }
+                    for (uid in uidsToClear) {
+                        TweakManager.setFirewallRule(uid, blockWifi = false, blockData = false)
+                        TweakManager.setAppBandwidthLimit(uid, 0)
+                    }
+                    fwPrefs.edit().clear().apply()
                 }
                 DaemonManager.PREF_TOWER_LOCK_ENABLED -> {
                     ShellUtils.runAsRoot("echo -e \"AT+ECELL=0\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null")
@@ -1400,11 +1442,13 @@ class SettingsActivity : AppCompatActivity() {
                     val freezerPrefs = getSharedPreferences("freezer_prefs", MODE_PRIVATE)
                     freezerPrefs.edit().putBoolean("auto_freeze_enabled", false).apply()
                     val frozen = FreezerManager.getFrozenApps(this)
-                    for (pkg in frozen) {
-                        FreezerManager.unfreezeApp(pkg)
-                        FreezerManager.setSpecialFreeze(this, pkg, false)
+                    val specialFrozen = FreezerManager.getSpecialFreezeApps(this)
+                    for (pkg in (frozen + specialFrozen)) {
+                        FreezerManager.unfreezeApp(this, pkg)
+                        if (pkg in specialFrozen) {
+                            FreezerManager.setSpecialFreeze(this, pkg, false)
+                        }
                     }
-                    ShellUtils.runAsRoot("for pkg in \$(pm list packages -3 | cut -d ':' -f2); do pm unsuspend \$pkg 2>/dev/null; am unfreeze --package \$pkg 2>/dev/null; am set-standby-bucket \$pkg active 2>/dev/null; done")
                 }
                 "app_extractor_enabled" -> {
                     // Feature state toggled off; card in System Tools hub dynamically hides
@@ -1441,7 +1485,8 @@ class SettingsActivity : AppCompatActivity() {
                 thread { 
                     val failed = MasterManager.revertAll(this)
                     runOnUiThread { 
-                        progress.dismiss()
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        try { if (progress.isShowing) progress.dismiss() } catch (_: Exception) {}
                         val msg = if (failed.isEmpty()) {
                             "All modifications reverted & all toggles switched OFF!"
                         } else {
@@ -1469,7 +1514,8 @@ class SettingsActivity : AppCompatActivity() {
                 thread {
                     MasterManager.revertAll(this)
                     runOnUiThread {
-                        progress.dismiss()
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        try { if (progress.isShowing) progress.dismiss() } catch (_: Exception) {}
                         val uri = android.net.Uri.fromParts("package", packageName, null)
                         val uninstallIntent = Intent(Intent.ACTION_DELETE, uri)
                         startActivity(uninstallIntent)

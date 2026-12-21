@@ -83,17 +83,26 @@ class UpdateShieldActivity : AppCompatActivity() {
         adapter.notifyDataSetChanged()
     }
 
+    private fun toggleMasterShield(isChecked: Boolean) {
+        thread {
+            UpdateShieldManager.setMasterEnabled(this, isChecked)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                updateHeaderStatus()
+                adapter.notifyDataSetChanged()
+                val msg = if (isChecked) {
+                    "🛡️ Master Setting Synced: Play Store Update Shield Active"
+                } else {
+                    "⏸️ Master Setting Synced: Play Store Update Shield Paused"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun setupListeners() {
         swMasterShieldSync.setOnCheckedChangeListener { _, isChecked ->
-            UpdateShieldManager.setMasterEnabled(this, isChecked)
-            updateHeaderStatus()
-            adapter.notifyDataSetChanged()
-            val msg = if (isChecked) {
-                "🛡️ Master Setting Synced: Play Store Update Shield Active"
-            } else {
-                "⏸️ Master Setting Synced: Play Store Update Shield Paused"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            toggleMasterShield(isChecked)
         }
 
         tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
@@ -174,15 +183,7 @@ class UpdateShieldActivity : AppCompatActivity() {
         swMasterShieldSync.setOnCheckedChangeListener(null)
         swMasterShieldSync.isChecked = isMasterOn
         swMasterShieldSync.setOnCheckedChangeListener { _, isChecked ->
-            UpdateShieldManager.setMasterEnabled(this, isChecked)
-            updateHeaderStatus()
-            adapter.notifyDataSetChanged()
-            val msg = if (isChecked) {
-                "🛡️ Master Setting Synced: Play Store Update Shield Active"
-            } else {
-                "⏸️ Master Setting Synced: Play Store Update Shield Paused"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            toggleMasterShield(isChecked)
         }
 
         if (isMasterOn) {
@@ -270,20 +271,22 @@ class UpdateShieldActivity : AppCompatActivity() {
 
             holder.swShield.setOnCheckedChangeListener { _, isChecked ->
                 item.isShielded = isChecked
+                val needsAutoMaster = isChecked && !UpdateShieldManager.isMasterEnabled(this@UpdateShieldActivity)
 
-                // If user toggles shield ON while master setting is OFF, automatically activate Master Setting!
-                if (isChecked && !UpdateShieldManager.isMasterEnabled(this@UpdateShieldActivity)) {
-                    UpdateShieldManager.setMasterEnabled(this@UpdateShieldActivity, true)
-                    Toast.makeText(this@UpdateShieldActivity, "⚡ Auto-activated Master Shield in Settings!", Toast.LENGTH_SHORT).show()
-                }
-
-                updateHeaderStatus()
-                holder.tvBadge.visibility = if (isChecked && UpdateShieldManager.isMasterEnabled(this@UpdateShieldActivity)) View.VISIBLE else View.GONE
+                holder.tvBadge.visibility = if (isChecked && (UpdateShieldManager.isMasterEnabled(this@UpdateShieldActivity) || needsAutoMaster)) View.VISIBLE else View.GONE
 
                 thread {
+                    if (needsAutoMaster) {
+                        UpdateShieldManager.setMasterEnabled(this@UpdateShieldActivity, true)
+                    }
                     val success = UpdateShieldManager.setShielded(this@UpdateShieldActivity, item.packageName, isChecked)
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (needsAutoMaster) {
+                            Toast.makeText(this@UpdateShieldActivity, "⚡ Auto-activated Master Shield in Settings!", Toast.LENGTH_SHORT).show()
+                        }
                         if (success) {
+                            updateHeaderStatus()
                             val msg = if (isChecked) {
                                 "🛡️ Shielded ${item.appName} (Play Store updates blocked)"
                             } else {
@@ -292,9 +295,14 @@ class UpdateShieldActivity : AppCompatActivity() {
                             Toast.makeText(this@UpdateShieldActivity, msg, Toast.LENGTH_SHORT).show()
                         } else {
                             Toast.makeText(this@UpdateShieldActivity, "Failed to apply shield for ${item.appName}", Toast.LENGTH_SHORT).show()
-                            holder.swShield.isChecked = !isChecked
                             item.isShielded = !isChecked
-                            holder.tvBadge.visibility = if (item.isShielded) View.VISIBLE else View.GONE
+                            val boundPos = holder.bindingAdapterPosition
+                            if (boundPos != RecyclerView.NO_POSITION && displayedApps.getOrNull(boundPos) === item) {
+                                holder.swShield.setOnCheckedChangeListener(null)
+                                holder.swShield.isChecked = item.isShielded
+                                holder.tvBadge.visibility = if (item.isShielded && UpdateShieldManager.isMasterEnabled(this@UpdateShieldActivity)) View.VISIBLE else View.GONE
+                                notifyItemChanged(boundPos)
+                            }
                             updateHeaderStatus()
                         }
                     }

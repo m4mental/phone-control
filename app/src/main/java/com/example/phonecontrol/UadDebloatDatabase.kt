@@ -64,7 +64,7 @@ object UadDebloatDatabase {
         UadPackage("com.google.android.feedback", "Market Feedback Agent", "GOOGLE", DebloatLevel.RECOMMENDED, "Sends crash reports and telemetry to Google"),
         UadPackage("com.google.android.printservice.recommendation", "Print Service Recommendation", "GOOGLE", DebloatLevel.RECOMMENDED, "Background plugin scanner for network printers"),
         UadPackage("com.android.bips", "Default Print Service", "GOOGLE", DebloatLevel.RECOMMENDED, "Built-in background Mopria print daemon"),
-        UadPackage("com.google.android.marvin.talkback", "TalkBack Accessibility", "GOOGLE", DebloatLevel.RECOMMENDED, "Screen reader service for vision-impaired users"),
+        UadPackage("com.google.android.marvin.talkback", "TalkBack Accessibility", "GOOGLE", DebloatLevel.ADVANCED, "Screen reader service for vision-impaired users"),
         UadPackage("com.google.android.projection.gearhead", "Android Auto", "GOOGLE", DebloatLevel.ADVANCED, "Automotive vehicle dashboard connection"),
         UadPackage("com.google.android.apps.subscriptions.red", "Google One", "GOOGLE", DebloatLevel.RECOMMENDED, "Subscription management and cloud backup promo"),
         UadPackage("com.google.android.apps.fitness", "Google Fit", "GOOGLE", DebloatLevel.RECOMMENDED, "Background fitness and pedometer tracking"),

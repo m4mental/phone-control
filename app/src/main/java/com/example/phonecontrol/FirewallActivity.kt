@@ -300,7 +300,9 @@ class FirewallActivity : AppCompatActivity() {
                 if (storedUid != -1) {
                     thread {
                         try {
-                            TweakManager.setFirewallRule(storedUid, curWifi, curData)
+                            if (!FirewallManager.isFirewallPaused(this@FirewallActivity)) {
+                                TweakManager.setFirewallRule(storedUid, curWifi, curData)
+                            }
                             FirewallManager.updateAllTiles(this@FirewallActivity)
                         } catch (_: Exception) {}
                     }
@@ -314,7 +316,9 @@ class FirewallActivity : AppCompatActivity() {
                 if (storedUid != -1) {
                     thread {
                         try {
-                            TweakManager.setFirewallRule(storedUid, curWifi, curData)
+                            if (!FirewallManager.isFirewallPaused(this@FirewallActivity)) {
+                                TweakManager.setFirewallRule(storedUid, curWifi, curData)
+                            }
                             FirewallManager.updateAllTiles(this@FirewallActivity)
                         } catch (_: Exception) {}
                     }
@@ -442,7 +446,9 @@ class FirewallActivity : AppCompatActivity() {
         
         thread {
             try {
-                TweakManager.setFirewallRule(app.uid, blockWifi = true, blockData = true)
+                if (!FirewallManager.isFirewallPaused(this)) {
+                    TweakManager.setFirewallRule(app.uid, blockWifi = true, blockData = true)
+                }
                 FirewallManager.updateMasterTile(this)
             } catch (_: Exception) {}
         }
@@ -457,10 +463,12 @@ class FirewallActivity : AppCompatActivity() {
             Pair(key, 0)
         }
 
-        val retainedUid = if (storedUid != -1) storedUid else prefs.getInt("uid_$key", prefs.getInt("uid_$pkg", -1))
+        val retainedUid = if (storedUid != -1) storedUid else prefs.getInt("uid_$key", if (userId == 0) prefs.getInt("uid_$pkg", -1) else -1)
         val current = prefs.getStringSet("blocked_packages", emptySet())?.toMutableSet() ?: mutableSetOf()
         current.remove(key)
-        current.remove(pkg) // Legacy fallback
+        if (userId == 0) {
+            current.remove(pkg) // Legacy fallback
+        }
 
         val editor = prefs.edit().putStringSet("blocked_packages", current)
             .remove("uid_$key")
@@ -469,27 +477,32 @@ class FirewallActivity : AppCompatActivity() {
             .remove("userid_$key")
             .remove("block_wifi_$key")
             .remove("block_data_$key")
+            .remove("bandwidth_limit_$key")
         if (userId == 0) {
             editor.remove("uid_$pkg")
             editor.remove("block_wifi_$pkg")
             editor.remove("block_data_$pkg")
+            editor.remove("bandwidth_limit_$pkg")
         }
         editor.apply()
         
         FirewallManager.removeAppFromSlot(this, key)
         thread {
             try {
-                val uid = if (retainedUid != -1) {
+                val uid = if (retainedUid > 0) {
                     retainedUid
-                } else {
+                } else if (userId == 0) {
                     try {
                         pm.getApplicationInfo(pkg, 0).uid
                     } catch (_: Exception) {
                         null
                     }
+                } else {
+                    null
                 }
-                if (uid != null) {
+                if (uid != null && uid > 0) {
                     TweakManager.setFirewallRule(uid, blockWifi = false, blockData = false)
+                    TweakManager.setAppBandwidthLimit(uid, 0)
                 }
                 FirewallManager.updateAllTiles(this)
             } catch (_: Exception) {}

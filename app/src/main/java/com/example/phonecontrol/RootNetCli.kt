@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.system.exitProcess
 
 /**
  * CLI Entrypoint executed strictly via Root Shell (`app_process`).
@@ -16,11 +17,15 @@ object RootNetCli {
     fun main(args: Array<String>) {
         if (args.isEmpty()) {
             System.err.println("ERR: Missing arguments")
-            return
+            exitProcess(1)
         }
 
         val mode = args[0]
-        val initialUrl = args.getOrNull(1) ?: return
+        val initialUrl = args.getOrNull(1)
+        if (initialUrl.isNullOrBlank()) {
+            System.err.println("ERR: Missing URL")
+            exitProcess(1)
+        }
 
         try {
             when (mode) {
@@ -32,7 +37,7 @@ object RootNetCli {
                     val destPath = args.getOrNull(2)
                     if (destPath.isNullOrBlank()) {
                         System.err.println("ERR: Missing destination path")
-                        return
+                        exitProcess(1)
                     }
                     val destFile = File(destPath)
                     destFile.parentFile?.mkdirs()
@@ -40,9 +45,14 @@ object RootNetCli {
                     downloadWithRedirects(initialUrl, destFile)
                     println("OK_DOWNLOAD")
                 }
+                else -> {
+                    System.err.println("ERR: Unknown mode '$mode'")
+                    exitProcess(1)
+                }
             }
         } catch (e: Exception) {
             System.err.println("ERR: ${e.message}")
+            exitProcess(1)
         }
     }
 

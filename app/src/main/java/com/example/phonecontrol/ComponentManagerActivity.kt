@@ -169,25 +169,26 @@ class ComponentManagerActivity : AppCompatActivity() {
 
             val list = mutableListOf<ComponentItem>()
 
-            // Query dumpsys disabled components safely without capturing enabled components
-            val dumpsysCmd = ShellUtils.runAsRoot("dumpsys package '$pkg'", 6000)
+            // Query dumpsys disabled components untruncated so sections near the end aren't dropped
             val rootDisabledSet = mutableSetOf<String>()
-            if (dumpsysCmd.exitCode == 0 && dumpsysCmd.output.contains("disabledComponents:")) {
-                var inDisabledSection = false
-                for (rawLine in dumpsysCmd.output.lines()) {
-                    val line = rawLine.trim()
-                    if (line.startsWith("disabledComponents:")) {
-                        inDisabledSection = true
-                        continue
-                    }
-                    if (inDisabledSection) {
-                        // Stop immediately when encountering another section header or blank line
-                        if (line.endsWith(":") || line.startsWith("User ") || line.isEmpty()) {
-                            inDisabledSection = false
-                            break
+            if (ShellUtils.isValidPackageName(pkg)) {
+                val dumpsysCmd = ShellUtils.runAsRootUntruncated("dumpsys package " + ShellUtils.shellQuote(pkg), 8000)
+                if (dumpsysCmd.isSuccess && dumpsysCmd.output.contains("disabledComponents:")) {
+                    var inDisabledSection = false
+                    for (rawLine in dumpsysCmd.output.lines()) {
+                        val line = rawLine.trim()
+                        if (line.startsWith("disabledComponents:")) {
+                            inDisabledSection = true
+                            continue
                         }
-                        if (line.contains(".") && !line.contains(" ")) {
-                            rootDisabledSet.add(line)
+                        if (inDisabledSection) {
+                            if (line.endsWith(":") || line.startsWith("User ") || line.isEmpty()) {
+                                inDisabledSection = false
+                                continue
+                            }
+                            if (line.contains(".") && !line.contains(" ")) {
+                                rootDisabledSet.add(line)
+                            }
                         }
                     }
                 }
@@ -261,13 +262,20 @@ class ComponentManagerActivity : AppCompatActivity() {
         val simple = clsName.substringAfterLast(".")
         val lower = clsName.lowercase()
 
-        val isBoot = lower.contains("boot") || lower.contains("startup") || lower.contains("autostart") ||
-                lower.contains("reboot") || lower.contains("quickboot") || lower.contains("poweron")
+        val isBoot = !lower.contains("bootstrap") && !lower.contains("androidx.work") && (
+                lower.contains("bootreceiver") || lower.contains("bootcompleted") ||
+                lower.contains("boot_completed") || lower.contains("onboot") ||
+                lower.contains("quickboot") || lower.contains("poweronreceiver") ||
+                lower.contains("startupreceiver") || lower.contains("autostartreceiver") ||
+                lower.contains("rebootreceiver") || lower.contains("autostart")
+        )
 
         val isTracker = lower.contains("analytics") || lower.contains("telemetry") || lower.contains("tracker") ||
-                lower.contains("metric") || lower.contains("measurement") || lower.contains("crashlytics") ||
-                lower.contains("firebase") || lower.contains("facebook") || lower.contains("adjust") ||
-                lower.contains("appsflyer") || lower.contains("branch") || lower.contains("umeng") ||
+                lower.contains("appmeasurement") || lower.contains("gms.measurement") || lower.contains("crashlytics") ||
+                lower.contains("firebase.analytics") || lower.contains("firebaseanalytics") || lower.contains("firebase.perf") ||
+                lower.contains("facebook.appevents") || lower.contains("facebook.ads") || lower.contains("facebook.marketing") ||
+                lower.contains("facebook.analytics") || lower.contains("adjust") || lower.contains("appsflyer") ||
+                lower.contains("branch.referral") || lower.contains("io.branch") || lower.contains("umeng") ||
                 lower.contains("bugly") || lower.contains("sensorevent") || lower.contains("mixpanel") ||
                 lower.contains("flurry") || lower.contains("braze") || lower.contains("onesignal") ||
                 lower.contains("unity3d.services") || lower.contains("kochava") || lower.contains("singular") ||
@@ -285,6 +293,7 @@ class ComponentManagerActivity : AppCompatActivity() {
         val isEnabled = when {
             rootDisabledSet.contains(clsName) -> false
             state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED -> false
+            state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER -> false
             state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
             else -> info.isEnabled
         }
@@ -336,13 +345,23 @@ class ComponentManagerActivity : AppCompatActivity() {
     }
 
     private fun toggleComponentState(item: ComponentItem, enabled: Boolean) {
-        item.isEnabled = enabled
+        if (!ShellUtils.isValidPackageName(item.packageName) || item.className.isBlank() || item.className.any { it.isWhitespace() }) {
+            Toast.makeText(this, "Invalid component identifier", Toast.LENGTH_SHORT).show()
+            filterAndDisplay()
+            return
+        }
         thread {
             val action = if (enabled) "enable" else "disable"
-            ShellUtils.runAsRoot("pm $action '${item.packageName}/${item.className}'")
+            val qComponent = ShellUtils.shellQuote("${item.packageName}/${item.className}")
+            val res = ShellUtils.runAsRoot("pm $action $qComponent", 8000)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                Toast.makeText(this, "${item.simpleName} $action" + "d", Toast.LENGTH_SHORT).show()
+                if (res.isSuccess) {
+                    item.isEnabled = enabled
+                    Toast.makeText(this, "${item.simpleName} ${action}d", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Failed to $action ${item.simpleName}", Toast.LENGTH_SHORT).show()
+                }
                 val disabledCount = allComponents.count { !it.isEnabled }
                 chipDisabled.text = "🛑 Disabled ($disabledCount)"
                 btnResetAll.visibility = if (disabledCount > 0) View.VISIBLE else View.GONE
@@ -364,12 +383,25 @@ class ComponentManagerActivity : AppCompatActivity() {
             .setPositiveButton("BLOCK BOOT") { _, _ ->
                 pbLoading.visibility = View.VISIBLE
                 thread {
-                    val batchCmd = bootItems.joinToString("; ") { "pm disable '${it.packageName}/${it.className}'" }
-                    ShellUtils.runAsRoot(batchCmd, 15000)
-                    for (item in bootItems) item.isEnabled = false
+                    var okCount = 0
+                    var failCount = 0
+                    for (item in bootItems) {
+                        if (!ShellUtils.isValidPackageName(item.packageName) || item.className.isBlank() || item.className.any { it.isWhitespace() }) {
+                            failCount++
+                            continue
+                        }
+                        val qComponent = ShellUtils.shellQuote("${item.packageName}/${item.className}")
+                        if (ShellUtils.runAsRoot("pm disable $qComponent", 8000).isSuccess) {
+                            item.isEnabled = false
+                            okCount++
+                        } else {
+                            failCount++
+                        }
+                    }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "Blocked ${bootItems.size} boot receivers!", Toast.LENGTH_SHORT).show()
+                        val msg = if (failCount == 0) "Blocked $okCount boot receivers!" else "Blocked $okCount boot receivers ($failCount failed)"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         loadComponentsForPackage(currentPackage)
                     }
                 }
@@ -391,12 +423,25 @@ class ComponentManagerActivity : AppCompatActivity() {
             .setPositiveButton("BLOCK TRACKERS") { _, _ ->
                 pbLoading.visibility = View.VISIBLE
                 thread {
-                    val batchCmd = trackers.joinToString("; ") { "pm disable '${it.packageName}/${it.className}'" }
-                    ShellUtils.runAsRoot(batchCmd, 15000)
-                    for (item in trackers) item.isEnabled = false
+                    var okCount = 0
+                    var failCount = 0
+                    for (item in trackers) {
+                        if (!ShellUtils.isValidPackageName(item.packageName) || item.className.isBlank() || item.className.any { it.isWhitespace() }) {
+                            failCount++
+                            continue
+                        }
+                        val qComponent = ShellUtils.shellQuote("${item.packageName}/${item.className}")
+                        if (ShellUtils.runAsRoot("pm disable $qComponent", 8000).isSuccess) {
+                            item.isEnabled = false
+                            okCount++
+                        } else {
+                            failCount++
+                        }
+                    }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "Blocked ${trackers.size} tracking components!", Toast.LENGTH_SHORT).show()
+                        val msg = if (failCount == 0) "Blocked $okCount tracking components!" else "Blocked $okCount tracking components ($failCount failed)"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         loadComponentsForPackage(currentPackage)
                     }
                 }
@@ -418,12 +463,25 @@ class ComponentManagerActivity : AppCompatActivity() {
             .setPositiveButton("RESET ALL") { _, _ ->
                 pbLoading.visibility = View.VISIBLE
                 thread {
-                    val batchCmd = disabledList.joinToString("; ") { "pm enable '${it.packageName}/${it.className}'" }
-                    ShellUtils.runAsRoot(batchCmd, 15000)
-                    for (item in disabledList) item.isEnabled = true
+                    var okCount = 0
+                    var failCount = 0
+                    for (item in disabledList) {
+                        if (!ShellUtils.isValidPackageName(item.packageName) || item.className.isBlank() || item.className.any { it.isWhitespace() }) {
+                            failCount++
+                            continue
+                        }
+                        val qComponent = ShellUtils.shellQuote("${item.packageName}/${item.className}")
+                        if (ShellUtils.runAsRoot("pm enable $qComponent", 8000).isSuccess) {
+                            item.isEnabled = true
+                            okCount++
+                        } else {
+                            failCount++
+                        }
+                    }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "Reset ${disabledList.size} components to enabled!", Toast.LENGTH_SHORT).show()
+                        val msg = if (failCount == 0) "Reset $okCount components to enabled!" else "Reset $okCount components ($failCount failed)"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         loadComponentsForPackage(currentPackage)
                     }
                 }
@@ -433,54 +491,60 @@ class ComponentManagerActivity : AppCompatActivity() {
     }
 
     private fun showAppPickerDialog() {
-        val apps = AppCacheManager.getOrLoadAllApps(this)
-        if (apps.isEmpty()) {
-            Toast.makeText(this, "Loading apps...", Toast.LENGTH_SHORT).show()
-            return
-        }
+        Toast.makeText(this, "Loading apps...", Toast.LENGTH_SHORT).show()
+        thread {
+            val apps = AppCacheManager.getOrLoadAllApps(this)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (apps.isEmpty()) {
+                    Toast.makeText(this, "No apps found", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
 
-        val dialogView = LayoutInflater.from(this).inflate(R.layout.layout_dialog_app_picker, null)
-        val etFilter = dialogView.findViewById<EditText>(R.id.etFilterAppPicker)
-        val lvApps = dialogView.findViewById<ListView>(R.id.lvAppPicker)
+                val dialogView = LayoutInflater.from(this).inflate(R.layout.layout_dialog_app_picker, null)
+                val etFilter = dialogView.findViewById<EditText>(R.id.etFilterAppPicker)
+                val lvApps = dialogView.findViewById<ListView>(R.id.lvAppPicker)
 
-        val fullLabels = apps.map { "${it.appName}\n${it.packageName}" }.toMutableList()
-        val appIndexList = apps.indices.toMutableList()
+                val fullLabels = apps.map { "${it.appName}\n${it.packageName}" }.toMutableList()
+                val appIndexList = apps.indices.toMutableList()
 
-        val listAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, fullLabels)
-        lvApps.adapter = listAdapter
+                val listAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, fullLabels)
+                lvApps.adapter = listAdapter
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Select App to Inspect")
-            .setView(dialogView)
-            .setNegativeButton("Cancel", null)
-            .create()
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("Select App to Inspect")
+                    .setView(dialogView)
+                    .setNegativeButton("Cancel", null)
+                    .create()
 
-        etFilter.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val q = s?.toString()?.trim()?.lowercase().orEmpty()
-                fullLabels.clear()
-                appIndexList.clear()
-                apps.forEachIndexed { index, app ->
-                    if (q.isBlank() || app.appName.lowercase().contains(q) || app.packageName.lowercase().contains(q)) {
-                        fullLabels.add("${app.appName}\n${app.packageName}")
-                        appIndexList.add(index)
+                etFilter.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        val q = s?.toString()?.trim()?.lowercase().orEmpty()
+                        fullLabels.clear()
+                        appIndexList.clear()
+                        apps.forEachIndexed { index, app ->
+                            if (q.isBlank() || app.appName.lowercase().contains(q) || app.packageName.lowercase().contains(q)) {
+                                fullLabels.add("${app.appName}\n${app.packageName}")
+                                appIndexList.add(index)
+                            }
+                        }
+                        listAdapter.notifyDataSetChanged()
+                    }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+
+                lvApps.setOnItemClickListener { _, _, position, _ ->
+                    if (position in appIndexList.indices) {
+                        val actualIndex = appIndexList[position]
+                        loadComponentsForPackage(apps[actualIndex].packageName)
+                        dialog.dismiss()
                     }
                 }
-                listAdapter.notifyDataSetChanged()
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
 
-        lvApps.setOnItemClickListener { _, _, position, _ ->
-            if (position in appIndexList.indices) {
-                val actualIndex = appIndexList[position]
-                loadComponentsForPackage(apps[actualIndex].packageName)
-                dialog.dismiss()
+                dialog.show()
             }
         }
-
-        dialog.show()
     }
 
     inner class ComponentAdapter(

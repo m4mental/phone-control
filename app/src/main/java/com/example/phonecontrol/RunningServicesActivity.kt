@@ -166,9 +166,13 @@ class RunningServicesActivity : AppCompatActivity() {
             val script = """
                 dumpsys activity services 2>/dev/null | awk '
                   /\* ServiceRecord\{/ {
+                    if (pkg != "" && srv != "") {
+                      print pkg "\t" srv "\t" pid "\t" is_fg
+                    }
                     split(${'$'}4, comp, "/")
                     pkg = comp[1]
                     srv = comp[2]
+                    sub(/\}.*/, "", srv)
                     pid = "0"
                     is_fg = "0"
                   }
@@ -182,7 +186,7 @@ class RunningServicesActivity : AppCompatActivity() {
                   /ConnectionRecord\{.*(FGS|FGSA)/ {
                     is_fg = "1"
                   }
-                  /createTime=/ {
+                  END {
                     if (pkg != "" && srv != "") {
                       print pkg "\t" srv "\t" pid "\t" is_fg
                     }
@@ -190,8 +194,21 @@ class RunningServicesActivity : AppCompatActivity() {
                 ' | sort -u
             """.trimIndent()
 
-            val rawOutput = ShellUtils.fastCmdResult(script, 3500)
-            val parsedLines = rawOutput.lines()
+            val rawRes = ShellUtils.runAsRootUntruncated(script, 15000)
+            if (!rawRes.isSuccess) {
+                val errMsg = "ERROR: ${rawRes.output.ifBlank { "Exit code ${rawRes.exitCode}" }}"
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    pbLoading.visibility = View.GONE
+                    swipeRefresh.isRefreshing = false
+                    tvEmpty.text = errMsg
+                    tvEmpty.visibility = View.VISIBLE
+                    Toast.makeText(this@RunningServicesActivity, errMsg, Toast.LENGTH_LONG).show()
+                }
+                return@thread
+            }
+
+            val parsedLines = rawRes.output.lines()
                 .map { it.trim() }
                 .filter { it.contains("\t") }
 
@@ -220,14 +237,16 @@ class RunningServicesActivity : AppCompatActivity() {
             val oomScores = mutableMapOf<Int, Int>()
             if (allPids.isNotEmpty()) {
                 val batchCmd = "for p in ${allPids.joinToString(" ")}; do [ -f /proc/\$p/oom_score_adj ] && echo \"\$p:\$(cat /proc/\$p/oom_score_adj 2>/dev/null)\"; done"
-                val out = ShellUtils.fastCmdResult(batchCmd, 2000)
-                for (line in out.lines()) {
-                    val parts = line.split(":")
-                    if (parts.size == 2) {
-                        val p = parts[0].trim().toIntOrNull()
-                        val adj = parts[1].trim().toIntOrNull()
-                        if (p != null && adj != null) {
-                            oomScores[p] = adj
+                val outRes = ShellUtils.runAsRootUntruncated(batchCmd, 5000)
+                if (outRes.isSuccess) {
+                    for (line in outRes.output.lines()) {
+                        val parts = line.split(":")
+                        if (parts.size == 2) {
+                            val p = parts[0].trim().toIntOrNull()
+                            val adj = parts[1].trim().toIntOrNull()
+                            if (p != null && adj != null) {
+                                oomScores[p] = adj
+                            }
                         }
                     }
                 }
@@ -304,6 +323,7 @@ class RunningServicesActivity : AppCompatActivity() {
             val backgroundCount = resultGroups.size - foregroundCount
 
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 allGroupsMaster.clear()
                 allGroupsMaster.addAll(resultGroups)
 
@@ -356,10 +376,16 @@ class RunningServicesActivity : AppCompatActivity() {
         // 1. Force Stop
         options.add("🛑 Force Stop (${group.appName})")
         actions.add {
+            if (!ShellUtils.isValidPackageName(group.packageName)) {
+                Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
+                return@add
+            }
             thread {
-                ShellUtils.fastCmd("am force-stop \"${group.packageName}\" 2>/dev/null")
+                val res = ShellUtils.runAsRoot("am force-stop ${ShellUtils.shellQuote(group.packageName)} 2>/dev/null", 8000)
                 runOnUiThread {
-                    Toast.makeText(this@RunningServicesActivity, "Stopped ${group.appName}", Toast.LENGTH_SHORT).show()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val msg = if (res.isSuccess) "Stopped ${group.appName}" else "Failed to stop ${group.appName}"
+                    Toast.makeText(this@RunningServicesActivity, msg, Toast.LENGTH_SHORT).show()
                     loadRunningServices(forceRefresh = true)
                 }
             }
@@ -371,6 +397,7 @@ class RunningServicesActivity : AppCompatActivity() {
             thread {
                 FreezerManager.freezeApp(this@RunningServicesActivity, group.packageName, force = true, isExplicitDismiss = true)
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this@RunningServicesActivity, "Hibernated ${group.appName}", Toast.LENGTH_SHORT).show()
                     loadRunningServices(forceRefresh = true)
                 }
@@ -557,13 +584,19 @@ class RunningServicesActivity : AppCompatActivity() {
                     .setTitle("Stop ${group.appName}?")
                     .setMessage("This will cleanly terminate active services of ${group.packageName}.")
                     .setPositiveButton("Stop") { _, _ ->
+                        if (!ShellUtils.isValidPackageName(group.packageName)) {
+                            Toast.makeText(this@RunningServicesActivity, "Invalid package name", Toast.LENGTH_SHORT).show()
+                            return@setPositiveButton
+                        }
                         thread {
-                            ShellUtils.fastCmd("am force-stop \"${group.packageName}\" 2>/dev/null")
-                            if (group.isConfiguredInFreezer) {
+                            val res = ShellUtils.runAsRoot("am force-stop ${ShellUtils.shellQuote(group.packageName)} 2>/dev/null", 8000)
+                            if (res.isSuccess && group.isConfiguredInFreezer) {
                                 FreezerManager.freezeApp(this@RunningServicesActivity, group.packageName, force = true, isExplicitDismiss = true)
                             }
                             runOnUiThread {
-                                Toast.makeText(this@RunningServicesActivity, "Stopped ${group.appName}", Toast.LENGTH_SHORT).show()
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                val msg = if (res.isSuccess) "Stopped ${group.appName}" else "Failed to stop ${group.appName}"
+                                Toast.makeText(this@RunningServicesActivity, msg, Toast.LENGTH_SHORT).show()
                                 loadRunningServices(forceRefresh = true)
                             }
                         }

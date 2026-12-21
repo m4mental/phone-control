@@ -511,10 +511,10 @@ object AutoEqManager {
         ),
         AutoEqHeadphone(
             brand = "OnePlus",
-            model = "OnePlus Buds Pro 2",
+            model = "OnePlus Buds Pro 2 (Dynaudio)",
             description = "Dynaudio Co-Tuned Harman Reference Target",
             preset = EqualizerPreset(
-                name = "OnePlus Buds Pro 2 [AutoEQ]",
+                name = "OnePlus Buds Pro 2 (Dynaudio) [AutoEQ]",
                 preamp = -2.2f,
                 parametric = false,
                 bands = mutableListOf(

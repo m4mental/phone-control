@@ -69,8 +69,8 @@ object AppExtractorManager {
             }
 
             // Fallback to pm path via root if split dirs not accessible
-            if (apkPaths.isEmpty()) {
-                val res = ShellUtils.runAsRoot("pm path ${pkg.packageName}", 5000)
+            if (apkPaths.isEmpty() && ShellUtils.isValidPackageName(pkg.packageName)) {
+                val res = ShellUtils.runAsRootUntruncated("pm path ${ShellUtils.shellQuote(pkg.packageName)}", 5000)
                 if (res.exitCode == 0) {
                     res.output.split("\n").forEach { line ->
                         val clean = line.trim().removePrefix("package:").trim()
@@ -116,13 +116,29 @@ object AppExtractorManager {
         return list.sortedBy { it.appName.lowercase() }
     }
 
+    private fun isTarArchiveSafe(qArchivePath: String, timeoutMs: Long = 120000): Boolean {
+        val listRes = ShellUtils.runAsRootUntruncated("tar -tzf $qArchivePath", timeoutMs)
+        if (!listRes.isSuccess) return false
+        for (rawLine in listRes.output.lines()) {
+            val entry = rawLine.trim()
+            if (entry.isEmpty()) continue
+            if (entry.startsWith("/") || entry.startsWith("\\")) return false
+            if (entry.split('/', '\\').any { it == ".." }) return false
+        }
+        return true
+    }
+
     /**
      * Extracts an installed app into a standalone .apk or bundle .apks archive in /sdcard/PHONE_CONTROL/extracted_apks/.
      */
     fun extractApp(context: Context, app: AppItem, onProgress: (String) -> Unit): ExtractResult {
+        if (!ShellUtils.isValidPackageName(app.packageName)) {
+            return ExtractResult(false, null, "Invalid package name.")
+        }
         try {
+            val qExtractDir = ShellUtils.shellQuote(EXTRACT_DIR)
             onProgress("📁 Preparing extraction destination...")
-            ShellUtils.runAsRoot("mkdir -p '$EXTRACT_DIR' && chmod 777 '$EXTRACT_DIR'", 5000)
+            ShellUtils.runAsRoot("mkdir -p $qExtractDir && chmod 755 $qExtractDir", 5000)
 
             val safeName = app.appName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val safeVersion = app.versionName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -132,11 +148,13 @@ object AppExtractorManager {
             if (!app.isSplit && app.apkPaths.isNotEmpty()) {
                 val outPath = "$EXTRACT_DIR/$baseFileName.apk"
                 onProgress("📤 Copying base APK (${formatSize(app.totalSize)})...")
-                val src = app.apkPaths[0]
-                val copyCmd = "cp '$src' '$outPath' && chmod 775 '$outPath'"
-                val res = ShellUtils.runAsRoot(copyCmd, 30000)
+                val qSrc = ShellUtils.shellQuote(app.apkPaths[0])
+                val qOutPath = ShellUtils.shellQuote(outPath)
+                val copyCmd = "cp $qSrc $qOutPath && chmod 644 $qOutPath"
+                val res = ShellUtils.runAsRoot(copyCmd, 60000)
 
-                if (res.exitCode == 0 && File(outPath).exists()) {
+                val exists = File(outPath).exists() || ShellUtils.runAsRoot("test -f $qOutPath", 5000).isSuccess
+                if (res.isSuccess && exists) {
                     return ExtractResult(true, outPath, "Exported successfully as standalone APK.")
                 } else {
                     return ExtractResult(false, null, "Failed to copy APK: ${res.output}")
@@ -145,22 +163,33 @@ object AppExtractorManager {
 
             // 2. Multi-Split APK bundle extraction (.apks)
             val outApks = "$EXTRACT_DIR/$baseFileName.apks"
+            val qOutApks = ShellUtils.shellQuote(outApks)
             onProgress("📦 Packaging ${app.apkPaths.size} split APKs into .apks bundle...")
 
-            // Stage in app cache directory then zip natively using Java ZipOutputStream
+            // Stage in app cache directory (owned by app UID, mode 700/600) then zip natively using Java ZipOutputStream
             val staging = File(context.cacheDir, "extractor_staging_${System.currentTimeMillis()}")
-            ShellUtils.runAsRoot("mkdir -p '${staging.absolutePath}' && chmod 777 '${staging.absolutePath}'", 5000)
-
-            for ((i, apkPath) in app.apkPaths.withIndex()) {
-                val fileName = File(apkPath).name
-                onProgress("Adding split [${i + 1}/${app.apkPaths.size}]: $fileName...")
-                ShellUtils.runAsRoot("cp '$apkPath' '${staging.absolutePath}/$fileName' && chmod 666 '${staging.absolutePath}/$fileName'", 15000)
+            if (!staging.mkdirs()) {
+                return ExtractResult(false, null, "Failed to create staging directory.")
             }
-
-            onProgress("🗜️ Compressing splits into standard .apks bundle...")
+            val appUid = android.os.Process.myUid()
+            val qStaging = ShellUtils.shellQuote(staging.absolutePath)
             var zipSuccess = false
             val localZip = File(context.cacheDir, "temp_bundle_${System.currentTimeMillis()}.apks")
             try {
+                ShellUtils.runAsRoot("chown $appUid:$appUid $qStaging && chmod 700 $qStaging", 5000)
+
+                for ((i, apkPath) in app.apkPaths.withIndex()) {
+                    val fileName = File(apkPath).name
+                    onProgress("Adding split [${i + 1}/${app.apkPaths.size}]: $fileName...")
+                    val qSrc = ShellUtils.shellQuote(apkPath)
+                    val qDst = ShellUtils.shellQuote("${staging.absolutePath}/$fileName")
+                    val cpRes = ShellUtils.runAsRoot("cp $qSrc $qDst && chown $appUid:$appUid $qDst && chmod 600 $qDst", 30000)
+                    if (!cpRes.isSuccess) {
+                        return ExtractResult(false, null, "Failed copying split $fileName: ${cpRes.output}")
+                    }
+                }
+
+                onProgress("🗜️ Compressing splits into standard .apks bundle...")
                 val stagingFiles = staging.listFiles()?.filter { it.isFile } ?: emptyList()
                 if (stagingFiles.isNotEmpty()) {
                     ZipOutputStream(java.io.BufferedOutputStream(FileOutputStream(localZip))).use { zos ->
@@ -179,9 +208,9 @@ object AppExtractorManager {
                     }
                     if (localZip.exists() && localZip.length() > 0) {
                         val qLocal = ShellUtils.shellQuote(localZip.absolutePath)
-                        val qOut = ShellUtils.shellQuote(outApks)
-                        val copyRes = ShellUtils.runAsRoot("cp $qLocal $qOut && chmod 775 $qOut", 15000)
-                        zipSuccess = copyRes.exitCode == 0
+                        val copyRes = ShellUtils.runAsRoot("cp $qLocal $qOutApks && chmod 644 $qOutApks", 60000)
+                        val outExists = File(outApks).exists() || ShellUtils.runAsRoot("test -f $qOutApks", 5000).isSuccess
+                        zipSuccess = copyRes.isSuccess && outExists
                     }
                 }
             } catch (ze: Exception) {
@@ -189,7 +218,7 @@ object AppExtractorManager {
             } finally {
                 try { if (localZip.exists()) localZip.delete() } catch (_: Exception) {}
                 // Cleanup staging
-                ShellUtils.runAsRoot("rm -rf " + ShellUtils.shellQuote(staging.absolutePath), 10000)
+                ShellUtils.runAsRoot("rm -rf $qStaging", 10000)
             }
 
             if (zipSuccess) {
@@ -197,11 +226,17 @@ object AppExtractorManager {
             } else {
                 // Fallback: copy individual splits to a folder
                 val outFolder = "$EXTRACT_DIR/$baseFileName"
-                ShellUtils.runAsRoot("mkdir -p '$outFolder'", 5000)
-                for (p in app.apkPaths) {
-                    ShellUtils.runAsRoot("cp '$p' '$outFolder/'", 15000)
+                val qOutFolder = ShellUtils.shellQuote(outFolder)
+                if (!ShellUtils.runAsRoot("mkdir -p $qOutFolder", 5000).isSuccess) {
+                    return ExtractResult(false, null, "Failed to create output folder.")
                 }
-                ShellUtils.runAsRoot("chmod -R 775 '$outFolder'", 5000)
+                for (p in app.apkPaths) {
+                    val qSrc = ShellUtils.shellQuote(p)
+                    if (!ShellUtils.runAsRoot("cp $qSrc $qOutFolder/", 30000).isSuccess) {
+                        return ExtractResult(false, null, "Failed copying split APK to folder.")
+                    }
+                }
+                ShellUtils.runAsRoot("chmod 755 $qOutFolder && chmod 644 $qOutFolder/*.apk 2>/dev/null", 5000)
                 return ExtractResult(true, outFolder, "Exported ${app.apkPaths.size} splits to directory.")
             }
         } catch (e: Exception) {
@@ -214,44 +249,68 @@ object AppExtractorManager {
      * Backs up complete app APKs (including all splits) and /data/data app data into .backup.tar.gz
      */
     fun backupAppWithData(context: Context, app: AppItem, onProgress: (String) -> Unit): ExtractResult {
+        if (!ShellUtils.isValidPackageName(app.packageName)) {
+            return ExtractResult(false, null, "Invalid package name.")
+        }
+        val staging = File(context.cacheDir, "backup_staging_${System.currentTimeMillis()}")
+        val qStaging = ShellUtils.shellQuote(staging.absolutePath)
         try {
+            val qBackupDir = ShellUtils.shellQuote(BACKUP_DIR)
             onProgress("📁 Preparing backup directory...")
-            ShellUtils.runAsRoot("mkdir -p '$BACKUP_DIR' && chmod 777 '$BACKUP_DIR'", 5000)
+            if (!ShellUtils.runAsRoot("mkdir -p $qBackupDir && chmod 755 $qBackupDir", 5000).isSuccess) {
+                return ExtractResult(false, null, "Failed to prepare backup directory.")
+            }
 
             val safeName = app.appName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val safeVersion = app.versionName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val baseFileName = "${safeName}_v${safeVersion}_${app.packageName}"
             val outArchive = "$BACKUP_DIR/$baseFileName.backup.tar.gz"
+            val qOutArchive = ShellUtils.shellQuote(outArchive)
+            val qPkg = ShellUtils.shellQuote(app.packageName)
 
             onProgress("⏸️ Pausing application session...")
-            ShellUtils.runAsRoot("am force-stop ${app.packageName}", 5000)
+            ShellUtils.runAsRoot("am force-stop $qPkg", 10000)
 
-            val staging = File(context.cacheDir, "backup_staging_${System.currentTimeMillis()}")
-            ShellUtils.runAsRoot("mkdir -p '${staging.absolutePath}/apks' '${staging.absolutePath}/data'", 5000)
+            val qStageApks = ShellUtils.shellQuote("${staging.absolutePath}/apks")
+            val qStageData = ShellUtils.shellQuote("${staging.absolutePath}/data")
+            if (!ShellUtils.runAsRoot("mkdir -p $qStageApks $qStageData && chmod 700 $qStaging $qStageApks $qStageData", 5000).isSuccess) {
+                return ExtractResult(false, null, "Failed to create staging directory.")
+            }
 
             // 1. Copy APKs
             onProgress("📤 Archiving application APKs (${app.apkPaths.size} files)...")
             for (p in app.apkPaths) {
                 val fName = File(p).name
-                ShellUtils.runAsRoot("cp '$p' '${staging.absolutePath}/apks/$fName'", 15000)
+                val qSrc = ShellUtils.shellQuote(p)
+                val qDst = ShellUtils.shellQuote("${staging.absolutePath}/apks/$fName")
+                if (!ShellUtils.runAsRoot("cp $qSrc $qDst && chmod 600 $qDst", 30000).isSuccess) {
+                    return ExtractResult(false, null, "Failed to archive APK: $fName")
+                }
             }
 
-            // 2. Archive data directory excluding caches
+            // 2. Archive data directory excluding caches (preserving permissions via cp -a)
             onProgress("💾 Archiving application data (/data/data/${app.packageName})...")
             val dataPath = "/data/data/${app.packageName}"
-            val copyDataCmd = "if [ -d '$dataPath' ]; then cp -r '$dataPath' '${staging.absolutePath}/data/'; rm -rf '${staging.absolutePath}/data/${app.packageName}/cache' '${staging.absolutePath}/data/${app.packageName}/code_cache'; fi"
-            ShellUtils.runAsRoot(copyDataCmd, 30000)
+            val qDataPath = ShellUtils.shellQuote(dataPath)
+            val qStagedPkgCache = ShellUtils.shellQuote("${staging.absolutePath}/data/${app.packageName}/cache")
+            val qStagedPkgCodeCache = ShellUtils.shellQuote("${staging.absolutePath}/data/${app.packageName}/code_cache")
+            val copyDataCmd = "if [ -d $qDataPath ]; then cp -a $qDataPath $qStageData/ && rm -rf $qStagedPkgCache $qStagedPkgCodeCache; fi"
+            if (!ShellUtils.runAsRoot(copyDataCmd, 120000).isSuccess) {
+                return ExtractResult(false, null, "Failed to copy app data directory.")
+            }
 
             // 3. Compress into .backup.tar.gz
             onProgress("🗜️ Compressing complete application bundle...")
-            val tarCmd = "cd '${staging.absolutePath}' && tar -czf '$outArchive' apks data && chmod 775 '$outArchive'"
-            val res = ShellUtils.runAsRoot(tarCmd, 60000)
+            val tarCmd = "tar -czf $qOutArchive -C $qStaging apks data && chmod 644 $qOutArchive"
+            val res = ShellUtils.runAsRoot(tarCmd, 240000)
 
-            // Cleanup staging
-            ShellUtils.runAsRoot("rm -rf '${staging.absolutePath}'", 10000)
-
-            if (res.exitCode == 0 && File(outArchive).exists()) {
-                val bSize = File(outArchive).length()
+            val exists = File(outArchive).exists() || ShellUtils.runAsRoot("test -f $qOutArchive", 5000).isSuccess
+            if (res.isSuccess && exists) {
+                val localSize = File(outArchive).takeIf { it.exists() }?.length() ?: 0L
+                val bSize = if (localSize > 0L) localSize else {
+                    ShellUtils.runAsRoot("stat -c %s $qOutArchive 2>/dev/null || wc -c < $qOutArchive", 5000)
+                        .output.trim().toLongOrNull() ?: 0L
+                }
                 return ExtractResult(true, outArchive, "Complete backup created (${formatSize(bSize)}).")
             } else {
                 return ExtractResult(false, null, "Failed to create backup archive: ${res.output}")
@@ -259,6 +318,8 @@ object AppExtractorManager {
         } catch (e: Exception) {
             Log.e(TAG, "Backup failed for ${app.packageName}", e)
             return ExtractResult(false, null, "Backup error: ${e.message}")
+        } finally {
+            ShellUtils.runAsRoot("rm -rf $qStaging", 10000)
         }
     }
 
@@ -266,55 +327,116 @@ object AppExtractorManager {
      * Restores application APKs and /data/data state from a .backup.tar.gz archive.
      */
     fun restoreAppWithData(context: Context, packageName: String, backupFilePath: String, onProgress: (String) -> Unit): Boolean {
-        try {
-            onProgress("📦 Unpacking backup archive...")
-            val staging = File(context.cacheDir, "restore_staging_${System.currentTimeMillis()}")
-            ShellUtils.runAsRoot("mkdir -p '${staging.absolutePath}'", 5000)
+        if (!ShellUtils.isValidPackageName(packageName)) return false
+        if (!ShellUtils.isPathContained(backupFilePath, "/sdcard/PHONE_CONTROL") || !backupFilePath.endsWith(".tar.gz")) {
+            return false
+        }
+        val staging = File(context.cacheDir, "restore_staging_${System.currentTimeMillis()}")
+        val qStaging = ShellUtils.shellQuote(staging.absolutePath)
+        val qBackupFile = ShellUtils.shellQuote(backupFilePath)
+        val qPkg = ShellUtils.shellQuote(packageName)
 
-            val untarCmd = "tar -xzf '$backupFilePath' -C '${staging.absolutePath}'"
-            val res = ShellUtils.runAsRoot(untarCmd, 60000)
-            if (res.exitCode != 0) {
-                ShellUtils.runAsRoot("rm -rf '${staging.absolutePath}'", 5000)
+        try {
+            // Tar Slip & integrity guard before root extraction
+            onProgress("🔍 Verifying backup archive integrity...")
+            if (!isTarArchiveSafe(qBackupFile, 120000)) {
+                return false
+            }
+
+            onProgress("📦 Unpacking backup archive...")
+            if (!ShellUtils.runAsRoot("mkdir -p $qStaging && chmod 700 $qStaging", 5000).isSuccess) {
+                return false
+            }
+
+            val untarCmd = "tar -xzpf $qBackupFile -C $qStaging"
+            val res = ShellUtils.runAsRoot(untarCmd, 240000)
+            if (!res.isSuccess) {
                 return false
             }
 
             // 1. Install APKs if present
             onProgress("📲 Installing application APKs...")
             val apksFolder = "${staging.absolutePath}/apks"
-            val installCmd = "pm install-create -r -t -d -g"
-            val sessionRes = ShellUtils.runAsRoot(installCmd, 10000)
-            val sessionId = Regex("\\[(\\d+)\\]").find(sessionRes.output)?.groupValues?.get(1)
+            val qApksFolder = ShellUtils.shellQuote(apksFolder)
+            val apkListRes = ShellUtils.runAsRootUntruncated("find $qApksFolder -maxdepth 1 -type f -name '*.apk' 2>/dev/null", 15000)
+            val apkFiles = if (apkListRes.isSuccess) {
+                apkListRes.output.lines().map { it.trim() }.filter { it.isNotBlank() }
+            } else emptyList()
 
-            if (sessionId != null) {
-                val writeCmd = "for f in '$apksFolder'/*.apk; do pm install-write -S \$(stat -c %s \"\$f\") $sessionId \$(basename \"\$f\") \"\$f\"; done"
-                ShellUtils.runAsRoot(writeCmd, 30000)
-                ShellUtils.runAsRoot("pm install-commit $sessionId", 30000)
-            } else {
-                ShellUtils.runAsRoot("pm install -r -d -g '$apksFolder'/*.apk", 30000)
+            if (apkFiles.isNotEmpty()) {
+                if (apkFiles.size == 1) {
+                    val qApk = ShellUtils.shellQuote(apkFiles[0])
+                    val installRes = ShellUtils.runAsRoot("pm install -r -d -g $qApk", 180000)
+                    if (!installRes.isSuccess || !installRes.output.contains("Success", ignoreCase = true)) {
+                        return false
+                    }
+                } else {
+                    val sessionRes = ShellUtils.runAsRoot("pm install-create -r -t -d -g", 20000)
+                    val sessionId = Regex("\\[(\\d+)\\]").find(sessionRes.output)?.groupValues?.get(1)
+                    if (!sessionRes.isSuccess || sessionId == null) return false
+
+                    for ((idx, apkPath) in apkFiles.withIndex()) {
+                        if (!ShellUtils.isPathContained(apkPath, apksFolder)) {
+                            ShellUtils.runAsRoot("pm install-abandon $sessionId 2>/dev/null", 10000)
+                            return false
+                        }
+                        val qApk = ShellUtils.shellQuote(apkPath)
+                        val splitName = "split_${idx}_" + File(apkPath).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        val qSplitName = ShellUtils.shellQuote(splitName)
+                        val size = ShellUtils.runAsRoot("stat -c %s $qApk 2>/dev/null || wc -c < $qApk", 10000)
+                            .output.trim().toLongOrNull() ?: run {
+                                ShellUtils.runAsRoot("pm install-abandon $sessionId 2>/dev/null", 10000)
+                                return false
+                            }
+                        val writeRes = ShellUtils.runAsRoot("pm install-write -S $size $sessionId $qSplitName $qApk", 180000)
+                        if (!writeRes.isSuccess || writeRes.output.contains("Failure", ignoreCase = true)) {
+                            ShellUtils.runAsRoot("pm install-abandon $sessionId 2>/dev/null", 10000)
+                            return false
+                        }
+                    }
+
+                    val commitRes = ShellUtils.runAsRoot("pm install-commit $sessionId", 180000)
+                    if (!commitRes.isSuccess || !commitRes.output.contains("Success", ignoreCase = true)) {
+                        return false
+                    }
+                }
             }
 
             // 2. Restore app data
             onProgress("📥 Restoring app data & fixing permissions...")
-            ShellUtils.runAsRoot("am force-stop $packageName", 5000)
+            ShellUtils.runAsRoot("am force-stop $qPkg", 10000)
 
-            val uidRes = ShellUtils.fastCmdResult("dumpsys package $packageName | grep userId= | head -n 1", 3000)
-            val uid = Regex("userId=(\\d+)").find(uidRes)?.groupValues?.get(1) ?: "10000"
+            var uid = try {
+                context.packageManager.getApplicationInfo(packageName, 0).uid
+            } catch (_: Exception) {
+                -1
+            }
+            if (uid <= 0) {
+                val uidRes = ShellUtils.runAsRoot("dumpsys package $qPkg | grep -m 5 userId=", 5000)
+                uid = Regex("userId=(\\d+)").find(uidRes.output)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            }
+            if (uid <= 0) {
+                return false
+            }
 
-            val restoreDataCmd = """
-                if [ -d '${staging.absolutePath}/data/$packageName' ]; then
-                    cp -r -p '${staging.absolutePath}/data/$packageName'/* '/data/data/$packageName/' 2>/dev/null
-                    chown -R $uid:$uid '/data/data/$packageName'
-                    chmod -R 771 '/data/data/$packageName'
-                    restorecon -R '/data/data/$packageName'
-                fi
-            """.trimIndent()
-            ShellUtils.runAsRoot(restoreDataCmd, 30000)
+            val stagedDataPath = "${staging.absolutePath}/data/$packageName"
+            val qStagedDataPath = ShellUtils.shellQuote(stagedDataPath)
+            val targetDataPath = "/data/data/$packageName"
+            val qTargetDataPath = ShellUtils.shellQuote(targetDataPath)
 
-            ShellUtils.runAsRoot("rm -rf '${staging.absolutePath}'", 5000)
+            if (ShellUtils.runAsRoot("test -d $qStagedDataPath", 5000).isSuccess) {
+                if (!ShellUtils.runAsRoot("test -d $qTargetDataPath", 5000).isSuccess) return false
+                if (!ShellUtils.runAsRoot("cp -a $qStagedDataPath/. $qTargetDataPath/", 180000).isSuccess) return false
+                if (!ShellUtils.runAsRoot("chown -R $uid:$uid $qTargetDataPath", 60000).isSuccess) return false
+                if (!ShellUtils.runAsRoot("restorecon -R $qTargetDataPath", 60000).isSuccess) return false
+            }
+
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Restore failed for $packageName", e)
             return false
+        } finally {
+            ShellUtils.runAsRoot("rm -rf $qStaging", 10000)
         }
     }
 

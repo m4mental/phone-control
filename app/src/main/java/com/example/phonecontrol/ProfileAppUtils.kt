@@ -34,8 +34,12 @@ object ProfileAppUtils {
 
             if (launcherApps != null && profiles.isNotEmpty()) {
                 for (userHandle in profiles) {
-                    val uidRegex = Regex("""\d+""").find(userHandle.toString())?.value ?: "0"
-                    val uId = uidRegex.toIntOrNull() ?: 0
+                    val uId = Regex("""UserHandle\{(\d+)\}""").find(userHandle.toString())?.groupValues?.get(1)?.toIntOrNull()
+                        ?: try {
+                            userHandle.javaClass.getMethod("getIdentifier").invoke(userHandle) as? Int
+                        } catch (_: Exception) {
+                            null
+                        } ?: 0
                     val cat = AppCategory.fromUserId(uId)
 
                     try {
@@ -86,17 +90,29 @@ object ProfileAppUtils {
                     if (seenKeys.contains(key)) continue
 
                     val uidVal = parts.find { it.startsWith("uid:") }?.removePrefix("uid:")?.toIntOrNull()
-                        ?: (uId * 100000 + (try { pm.getApplicationInfo(pkgName, 0).uid % 100000 } catch (_: Exception) { 10000 }))
+                        ?: if (uId == 0) {
+                            try { pm.getApplicationInfo(pkgName, 0).uid } catch (_: Exception) { 10000 }
+                        } else {
+                            uId * 100000 + 10000
+                        }
 
                     seenKeys.add(key)
-                    val label = try {
-                        pm.getApplicationLabel(pm.getApplicationInfo(pkgName, 0)).toString()
-                    } catch (_: Exception) {
-                        pkgName.substringAfterLast(".")
+                    val label = if (uId == 0) {
+                        try {
+                            pm.getApplicationLabel(pm.getApplicationInfo(pkgName, 0)).toString()
+                        } catch (_: Exception) {
+                            pkgName.substringAfterLast(".")
+                        }
+                    } else {
+                        "${pkgName.substringAfterLast(".")} (User $uId)"
                     }
-                    val icon = try {
-                        pm.getApplicationIcon(pkgName)
-                    } catch (_: Exception) {
+                    val icon = if (uId == 0) {
+                        try {
+                            pm.getApplicationIcon(pkgName)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
                         null
                     }
                     list.add(

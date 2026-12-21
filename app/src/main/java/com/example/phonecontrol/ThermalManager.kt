@@ -3,16 +3,18 @@ package com.example.phonecontrol
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.wifi.WifiManager
 import android.os.BatteryManager as AndroidBatteryManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 
 object ThermalManager {
 
     private const val MTK_THERMAL_SWITCH = "/sys/module/mtk_thermal/parameters/thermal_active"
     private const val THERMAL_CONFIG_PATH = "/sys/devices/virtual/thermal/thermal_message/sconfig"
     
-    var isCooldownActive = false
+    @Volatile var isCooldownActive = false
 
     fun setThrottlingEnabled(enabled: Boolean) {
         val value = if (enabled) "1" else "0"
@@ -131,11 +133,29 @@ object ThermalManager {
         if (isCooldownActive) return
         isCooldownActive = true
 
-        val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
-        prefs.edit()
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
+        val editor = prefs.edit()
             .putBoolean("is_cooldown_active", true)
             .putLong("cooldown_start_timestamp", System.currentTimeMillis())
-            .apply()
+
+        if (!prefs.getBoolean("cooldown_net_state_saved", false)) {
+            val savedAirplane = try {
+                Settings.Global.getInt(appCtx.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0)
+            } catch (_: Exception) { 0 }
+            val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val savedWifi = try {
+                wm?.isWifiEnabled ?: (Settings.Global.getInt(appCtx.contentResolver, Settings.Global.WIFI_ON, 1) != 0)
+            } catch (_: Exception) { false }
+            val savedMobileData = try {
+                Settings.Global.getInt(appCtx.contentResolver, "mobile_data", 1) != 0
+            } catch (_: Exception) { false }
+            editor.putBoolean("cooldown_net_state_saved", true)
+                .putInt("cooldown_saved_airplane", savedAirplane)
+                .putBoolean("cooldown_saved_wifi", savedWifi)
+                .putBoolean("cooldown_saved_mobile_data", savedMobileData)
+        }
+        editor.apply()
 
         // 1. Force Maximum Throttling and Battery Saver
         setThrottlingEnabled(true)
@@ -151,12 +171,13 @@ object ThermalManager {
         ShellUtils.fastCmd("svc data disable")
 
         // 4. Notify Service to start 2-minute timer notification
-        val intent = Intent("com.example.phonecontrol.ACTION_COOLDOWN_START")
-        context.sendBroadcast(intent)
+        val intent = Intent("com.example.phonecontrol.ACTION_COOLDOWN_START").apply {
+            setPackage(appCtx.packageName)
+        }
+        appCtx.sendBroadcast(intent)
 
         Handler(Looper.getMainLooper()).postDelayed({
-            revertCooldown(context)
-            isCooldownActive = false
+            revertCooldown(appCtx)
             onComplete()
         }, 120000)
     }
@@ -165,7 +186,8 @@ object ThermalManager {
      * Recovery check on boot / service launch to ensure airplane mode is never stuck.
      */
     fun checkAndRecoverCooldown(context: Context) {
-        val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
         val wasActive = prefs.getBoolean("is_cooldown_active", false)
         val startTime = prefs.getLong("cooldown_start_timestamp", 0L)
         
@@ -173,24 +195,36 @@ object ThermalManager {
             isCooldownActive = true
             val elapsed = System.currentTimeMillis() - startTime
             if (elapsed >= 120000) {
-                revertCooldown(context)
+                revertCooldown(appCtx)
             } else {
                 val remaining = 120000 - elapsed
                 Handler(Looper.getMainLooper()).postDelayed({
-                    revertCooldown(context)
+                    revertCooldown(appCtx)
                 }, remaining)
             }
         }
     }
 
     private fun revertCooldown(context: Context) {
-        val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
         try {
-            // 1. Restore Networks
-            ShellUtils.fastCmd("settings put global airplane_mode_on 0")
-            ShellUtils.fastCmd("am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false")
-            ShellUtils.fastCmd("svc wifi enable")
-            ShellUtils.fastCmd("svc data enable")
+            // 1. Restore Networks to their exact pre-cooldown state
+            val hasSaved = prefs.getBoolean("cooldown_net_state_saved", false)
+            val savedAirplane = if (hasSaved) prefs.getInt("cooldown_saved_airplane", 0) else 0
+            val savedWifi = if (hasSaved) prefs.getBoolean("cooldown_saved_wifi", true) else true
+            val savedMobileData = if (hasSaved) prefs.getBoolean("cooldown_saved_mobile_data", true) else true
+
+            if (savedAirplane == 0) {
+                ShellUtils.fastCmd("settings put global airplane_mode_on 0")
+                ShellUtils.fastCmd("am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false")
+            }
+            if (savedWifi) {
+                ShellUtils.fastCmd("svc wifi enable")
+            }
+            if (savedMobileData) {
+                ShellUtils.fastCmd("svc data enable")
+            }
             
             val isThrottlingDisabled = prefs.getBoolean("disable_throttling", false)
             setThrottlingEnabled(!isThrottlingDisabled)
@@ -210,11 +244,19 @@ object ThermalManager {
             TweakManager.limitCpuFrequency(100)
             prefs.edit().putInt("active_cpu_cap", 100).apply()
 
-            val intent = Intent("com.example.phonecontrol.ACTION_COOLDOWN_END")
-            context.sendBroadcast(intent)
+            val intent = Intent("com.example.phonecontrol.ACTION_COOLDOWN_END").apply {
+                setPackage(appCtx.packageName)
+            }
+            appCtx.sendBroadcast(intent)
         } finally {
             isCooldownActive = false
-            prefs.edit().putBoolean("is_cooldown_active", false).apply()
+            prefs.edit()
+                .putBoolean("is_cooldown_active", false)
+                .remove("cooldown_net_state_saved")
+                .remove("cooldown_saved_airplane")
+                .remove("cooldown_saved_wifi")
+                .remove("cooldown_saved_mobile_data")
+                .apply()
         }
     }
 }

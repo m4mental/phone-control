@@ -654,8 +654,11 @@ class AdbShellActivity : AppCompatActivity() {
             .setView(et)
             .setPositiveButton("ENABLE") { _, _ ->
                 val pkg = et.text.toString().trim()
-                if (pkg.isNotEmpty()) {
-                    executeCommand("pm default-state --user 0 $pkg; pm unhide $pkg; pm enable $pkg; pm unsuspend $pkg")
+                if (ShellUtils.isValidPackageName(pkg)) {
+                    val qPkg = ShellUtils.shellQuote(pkg)
+                    executeCommand("pm default-state --user 0 $qPkg; pm unhide $qPkg; pm enable $qPkg; pm unsuspend $qPkg")
+                } else {
+                    Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -670,8 +673,11 @@ class AdbShellActivity : AppCompatActivity() {
             .setView(et)
             .setPositiveButton("DISABLE") { _, _ ->
                 val pkg = et.text.toString().trim()
-                if (pkg.isNotEmpty()) {
-                    executeCommand("pm disable-user --user 0 $pkg; pm hide $pkg")
+                if (ShellUtils.isValidPackageName(pkg)) {
+                    val qPkg = ShellUtils.shellQuote(pkg)
+                    executeCommand("pm disable-user --user 0 $qPkg; pm hide $qPkg")
+                } else {
+                    Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -686,8 +692,11 @@ class AdbShellActivity : AppCompatActivity() {
             .setView(et)
             .setPositiveButton("DELETE") { _, _ ->
                 val pkg = et.text.toString().trim()
-                if (pkg.isNotEmpty()) {
-                    executeCommand("pm uninstall --all-users $pkg")
+                if (ShellUtils.isValidPackageName(pkg)) {
+                    val qPkg = ShellUtils.shellQuote(pkg)
+                    executeCommand("pm uninstall --all-users $qPkg")
+                } else {
+                    Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -748,8 +757,10 @@ class AdbShellActivity : AppCompatActivity() {
             return
         }
 
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val biometricManager = BiometricManager.from(this)
-        if (biometricManager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS) {
+        val authStatus = biometricManager.canAuthenticate(authenticators)
+        if (authStatus == BiometricManager.BIOMETRIC_SUCCESS) {
             val executor = ContextCompat.getMainExecutor(this)
             val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -766,13 +777,14 @@ class AdbShellActivity : AppCompatActivity() {
 
             val promptInfo = BiometricPrompt.PromptInfo.Builder()
                 .setTitle("Root Terminal Security")
-                .setSubtitle("Authenticate fingerprint to access superuser shell")
-                .setNegativeButtonText("Cancel")
+                .setSubtitle("Authenticate to access superuser shell")
+                .setAllowedAuthenticators(authenticators)
                 .build()
 
             prompt.authenticate(promptInfo)
         } else {
-            findViewById<View>(android.R.id.content).visibility = View.VISIBLE
+            Toast.makeText(this, "Terminal Locked: Authentication unavailable ($authStatus)", Toast.LENGTH_LONG).show()
+            finish()
         }
     }
 

@@ -140,12 +140,20 @@ class ModeControlTileService : TileService() {
         // Apply Mode in background thread
         thread {
             if (nextMode == "rbAutomatic") {
-                startService(Intent(this, AutoTweakService::class.java))
-            } else {
-                val stopAiIntent = Intent(this, AutoTweakService::class.java).apply {
-                    action = AutoTweakService.ACTION_STOP_AI_TICKER
+                try {
+                    startService(Intent(this, AutoTweakService::class.java))
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to start AutoTweakService: ${e.message}")
                 }
-                startService(stopAiIntent)
+            } else {
+                try {
+                    val stopAiIntent = Intent(this, AutoTweakService::class.java).apply {
+                        action = AutoTweakService.ACTION_STOP_AI_TICKER
+                    }
+                    startService(stopAiIntent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to stop AI ticker: ${e.message}")
+                }
 
                 prefs.edit().remove("active_ai_label").apply()
                 val displayMode = when (nextMode) {
@@ -219,13 +227,16 @@ class ModeControlTileService : TileService() {
         val activePerAppMode = prefs.getString("active_per_app_mode", null)
         val activePerAppPkg = prefs.getString("active_per_app_pkg", null)
         if (forcedMode == null && activePerAppMode != null) {
-            val appLabel = try {
-                if (!activePerAppPkg.isNullOrBlank()) {
-                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(activePerAppPkg, 0)).toString()
-                } else null
-            } catch (e: Exception) {
-                activePerAppPkg
-            }
+            val pkgs = activePerAppPkg?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            val appLabel = if (pkgs.isNotEmpty()) {
+                val firstPkg = pkgs.first()
+                val firstLabel = try {
+                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(firstPkg, 0)).toString()
+                } catch (e: Exception) {
+                    firstPkg
+                }
+                if (pkgs.size > 1) "$firstLabel +${pkgs.size - 1}" else firstLabel
+            } else null
             tile.label = "Mode: $activePerAppMode"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 tile.subtitle = if (appLabel != null) "Per-App: $appLabel" else "Per-App Profile"

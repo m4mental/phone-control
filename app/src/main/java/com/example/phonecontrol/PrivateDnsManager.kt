@@ -95,7 +95,7 @@ object PrivateDnsManager {
             ShellUtils.runAsRoot("settings get global private_dns_mode", 3000).output
         }.trim().lowercase()
 
-        if (mode == "off" || mode == "null" || mode.isBlank()) {
+        if (mode == "off" || mode == "null" || mode.isBlank() || mode == "opportunistic") {
             return DnsProvider.OFF
         }
 
@@ -110,6 +110,7 @@ object PrivateDnsManager {
         }.trim().lowercase()
 
         return when {
+            mode == "hostname" && (spec.isBlank() || spec == "null") -> DnsProvider.OFF
             spec.contains("adguard") -> DnsProvider.ADGUARD
             spec.contains("cloudflare") -> DnsProvider.CLOUDFLARE
             spec.contains("google") -> DnsProvider.GOOGLE
@@ -117,7 +118,7 @@ object PrivateDnsManager {
             spec.contains("mullvad") -> DnsProvider.MULLVAD
             spec.contains("controld") -> DnsProvider.CONTROLD
             mode == "hostname" && spec.isNotBlank() && spec != "null" -> DnsProvider.CUSTOM
-            else -> if (mode == "hostname") DnsProvider.ADGUARD else DnsProvider.OFF
+            else -> DnsProvider.OFF
         }
     }
 
@@ -144,6 +145,9 @@ object PrivateDnsManager {
         val cmd = if (provider == DnsProvider.OFF) {
             "settings put global private_dns_mode off && settings delete global private_dns_specifier"
         } else {
+            if (provider.mode == "hostname" && (provider.specifier.isBlank() || !ShellUtils.isValidHostname(provider.specifier))) {
+                return false
+            }
             if (provider.specifier.isNotBlank() && !ShellUtils.isValidHostname(provider.specifier)) {
                 return false
             }

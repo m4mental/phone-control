@@ -422,11 +422,11 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekPreamp.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     val gainDb = (progress - 120) / 10.0f
                     tvPreampValue.text = String.format(Locale.US, "%+.1f dB", gainDb)
                     currentPreset?.preamp = gainDb
-                    StudioDspManager.setPreampGain(gainDb)
+                    onUserModifiedPreset()
+                    StudioDspManager.setPreampGain(gainDb, this@StudioEqualizerActivity)
                 }
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -437,7 +437,6 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekToneBass.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     val gainDb = (progress - 120) / 10.0f
                     tvToneBassValue.text = String.format(Locale.US, "%+.1f dB", gainDb)
                     currentPreset?.let { preset ->
@@ -448,6 +447,7 @@ class StudioEqualizerActivity : AppCompatActivity() {
                         } else {
                             shelf.gain = gainDb
                         }
+                        onUserModifiedPreset()
                         curveView.setBands(preset.bands)
                         StudioDspManager.applyPreset(this@StudioEqualizerActivity, preset)
                     }
@@ -461,7 +461,6 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekToneTreble.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     val gainDb = (progress - 120) / 10.0f
                     tvToneTrebleValue.text = String.format(Locale.US, "%+.1f dB", gainDb)
                     currentPreset?.let { preset ->
@@ -472,6 +471,7 @@ class StudioEqualizerActivity : AppCompatActivity() {
                         } else {
                             shelf.gain = gainDb
                         }
+                        onUserModifiedPreset()
                         curveView.setBands(preset.bands)
                         StudioDspManager.applyPreset(this@StudioEqualizerActivity, preset)
                     }
@@ -510,8 +510,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
             layoutSurroundControls.alpha = if (isChecked) 1.0f else 0.4f
             currentPreset?.let {
                 if (it.surroundEnabled != isChecked) {
-                    onUserModifiedPreset()
                     it.surroundEnabled = isChecked
+                    onUserModifiedPreset()
                 }
             }
             StudioDspManager.setDifferentialSurround(this, isChecked, seekSurround.progress)
@@ -519,8 +519,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekSurround.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     currentPreset?.surroundStrength = progress
+                    onUserModifiedPreset()
                     tvSurroundStrength.text = "Level: ${progress / 10}%"
                     StudioDspManager.setDifferentialSurround(this@StudioEqualizerActivity, switchSurround.isChecked, progress)
                 }
@@ -534,8 +534,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
             scrollReverbChips.alpha = if (isChecked) 1.0f else 0.4f
             currentPreset?.let {
                 if (it.reverbEnabled != isChecked) {
-                    onUserModifiedPreset()
                     it.reverbEnabled = isChecked
+                    onUserModifiedPreset()
                 }
             }
             StudioDspManager.setReverberation(this, isChecked, getSelectedReverbPreset())
@@ -545,8 +545,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
                 val preset = getSelectedReverbPreset()
                 currentPreset?.let {
                     if (it.reverbPreset != preset) {
-                        onUserModifiedPreset()
                         it.reverbPreset = preset
+                        onUserModifiedPreset()
                     }
                 }
                 StudioDspManager.setReverberation(this, switchReverb.isChecked, preset)
@@ -558,8 +558,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
             layoutDynamicControls.alpha = if (isChecked) 1.0f else 0.4f
             currentPreset?.let {
                 if (it.dynamicSystemEnabled != isChecked) {
-                    onUserModifiedPreset()
                     it.dynamicSystemEnabled = isChecked
+                    onUserModifiedPreset()
                 }
             }
             StudioDspManager.setDynamicSystem(this, isChecked, seekDynamicSystem.progress)
@@ -567,8 +567,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekDynamicSystem.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     currentPreset?.dynamicSystemIntensity = progress
+                    onUserModifiedPreset()
                     tvDynamicIntensity.text = "Drive: ${progress / 10}%"
                     StudioDspManager.setDynamicSystem(this@StudioEqualizerActivity, switchDynamicSystem.isChecked, progress)
                 }
@@ -582,8 +582,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
             layoutClarityControls.alpha = if (isChecked) 1.0f else 0.4f
             currentPreset?.let {
                 if (it.clarityEnabled != isChecked) {
-                    onUserModifiedPreset()
                     it.clarityEnabled = isChecked
+                    onUserModifiedPreset()
                 }
             }
             StudioDspManager.setAudioClarity(this, isChecked, seekClarity.progress)
@@ -591,8 +591,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekClarity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     currentPreset?.clarityLevel = progress
+                    onUserModifiedPreset()
                     tvClarityLevel.text = "Level: ${progress / 10}%"
                     StudioDspManager.setAudioClarity(this@StudioEqualizerActivity, switchClarity.isChecked, progress)
                 }
@@ -606,8 +606,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
             layoutCrossfeedControls.alpha = if (isChecked) 1.0f else 0.4f
             currentPreset?.let {
                 if (it.crossfeedEnabled != isChecked) {
-                    onUserModifiedPreset()
                     it.crossfeedEnabled = isChecked
+                    onUserModifiedPreset()
                 }
             }
             StudioDspManager.setCrossfeed(this, isChecked, seekCrossfeed.progress)
@@ -615,8 +615,8 @@ class StudioEqualizerActivity : AppCompatActivity() {
         seekCrossfeed.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    onUserModifiedPreset()
                     currentPreset?.crossfeedLevel = progress
+                    onUserModifiedPreset()
                     tvCrossfeedLevel.text = "Level: ${progress / 10}%"
                     StudioDspManager.setCrossfeed(this@StudioEqualizerActivity, switchCrossfeed.isChecked, progress)
                 }
@@ -775,12 +775,14 @@ class StudioEqualizerActivity : AppCompatActivity() {
 
     private fun onUserModifiedPreset() {
         val active = currentPreset ?: return
-        if (PowerampPresetManager.isBuiltInPreset(active.name)) {
+        if (PowerampPresetManager.isBuiltInPreset(active.name) && !active.name.endsWith(" (Custom)")) {
             active.name = "${active.name} (Custom)"
             tvActivePresetHeader.text = active.name
-            tvProfileTypeBadge.text = "CUSTOM (UNSAVED)"
-            tvProfileTypeBadge.setTextColor(android.graphics.Color.parseColor("#FB923C"))
         }
+        tvProfileTypeBadge.text = "CUSTOM (AUTO-SAVED)"
+        tvProfileTypeBadge.setTextColor(android.graphics.Color.parseColor("#34D399"))
+        PowerampPresetManager.setActivePresetName(this, active.name)
+        PowerampPresetManager.saveCustomPreset(this, active.deepCopy())
     }
 
     private fun updateMasterStatusText(enabled: Boolean = PowerampPresetManager.isMasterEnabled(this)) {
@@ -990,10 +992,10 @@ class StudioEqualizerActivity : AppCompatActivity() {
             seekGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        onUserModifiedPreset()
                         val gainDb = (prog - 150) / 10.0f
                         band.gain = gainDb
                         tvGain.text = String.format(Locale.US, "%+.1f", gainDb)
+                        onUserModifiedPreset()
 
                         // Update visualizer curve & audio DSP
                         curveView.setBands(preset.bands)
@@ -1109,7 +1111,7 @@ class StudioEqualizerActivity : AppCompatActivity() {
 
     private fun showSavePresetDialog() {
         val active = currentPreset ?: return
-        val defaultName = if (PowerampPresetManager.isBuiltInPreset(active.name)) "${active.name} (Custom)" else active.name
+        val defaultName = if (PowerampPresetManager.isBuiltInPreset(active.name) && !active.name.endsWith(" (Custom)")) "${active.name} (Custom)" else active.name
         val editText = EditText(this).apply {
             setText(defaultName)
             setSelection(defaultName.length)
@@ -1355,46 +1357,50 @@ class StudioEqualizerActivity : AppCompatActivity() {
         val listView = dialogView.findViewById<ListView>(R.id.lvApps)
 
         val pm = packageManager
+        class PickerAppItem(val info: ApplicationInfo, val label: String, val icon: android.graphics.drawable.Drawable?)
 
-        fun getInstalledApps(): List<ApplicationInfo> {
-            val flags = PackageManager.GET_META_DATA
-            return pm.getInstalledApplications(flags).filter {
-                (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
-                pm.getLaunchIntentForPackage(it.packageName) != null
-            }.sortedBy { pm.getApplicationLabel(it).toString().lowercase(Locale.ROOT) }
-        }
+        val allItems = mutableListOf<PickerAppItem>()
+        val filteredItems = mutableListOf<PickerAppItem>()
+        tvAppCount.text = "Loading apps..."
 
-        val allApps = cachedInstalledApps ?: getInstalledApps().also { cachedInstalledApps = it }
-        val filteredApps = allApps.toMutableList()
-        tvAppCount.text = "${filteredApps.size} apps available"
-
-        val adapter = object : ArrayAdapter<ApplicationInfo>(this, R.layout.item_per_app_picker, filteredApps) {
+        val adapter = object : ArrayAdapter<PickerAppItem>(this, R.layout.item_per_app_picker, filteredItems) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val view = convertView ?: layoutInflater.inflate(R.layout.item_per_app_picker, parent, false)
-                val app = getItem(position)!!
-                view.findViewById<ImageView>(R.id.ivAppIcon).setImageDrawable(pm.getApplicationIcon(app))
-                view.findViewById<TextView>(R.id.tvAppName).text = pm.getApplicationLabel(app)
-                view.findViewById<TextView>(R.id.tvPackageName).text = app.packageName
+                val item = getItem(position)!!
+                val ivIcon = view.findViewById<ImageView>(R.id.ivAppIcon)
+                if (item.icon != null) {
+                    ivIcon.setImageDrawable(item.icon)
+                } else {
+                    ivIcon.setImageResource(android.R.drawable.sym_def_app_icon)
+                }
+                view.findViewById<TextView>(R.id.tvAppName).text = item.label
+                view.findViewById<TextView>(R.id.tvPackageName).text = item.info.packageName
                 return view
             }
         }
         listView.adapter = adapter
 
+        fun applyFilter(rawQuery: String) {
+            filteredItems.clear()
+            val query = rawQuery.trim().lowercase(Locale.ROOT)
+            if (query.isEmpty()) {
+                filteredItems.addAll(allItems)
+                tvAppCount.text = "${filteredItems.size} apps available"
+            } else {
+                filteredItems.addAll(allItems.filter {
+                    it.label.lowercase(Locale.ROOT).contains(query) ||
+                    it.info.packageName.lowercase(Locale.ROOT).contains(query)
+                })
+                tvAppCount.text = "${filteredItems.size} apps found"
+            }
+            adapter.notifyDataSetChanged()
+        }
+
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
-                filteredApps.clear()
-                val query = s?.toString()?.trim()?.lowercase(Locale.ROOT) ?: ""
-                if (query.isEmpty()) {
-                    filteredApps.addAll(allApps)
-                    tvAppCount.text = "${filteredApps.size} apps available"
-                } else {
-                    filteredApps.addAll(allApps.filter {
-                        pm.getApplicationLabel(it).toString().lowercase(Locale.ROOT).contains(query) ||
-                        it.packageName.lowercase(Locale.ROOT).contains(query)
-                    })
-                    tvAppCount.text = "${filteredApps.size} apps found"
+                if (allItems.isNotEmpty()) {
+                    applyFilter(s?.toString() ?: "")
                 }
-                adapter.notifyDataSetChanged()
             }
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1404,9 +1410,9 @@ class StudioEqualizerActivity : AppCompatActivity() {
         btnClose.setOnClickListener { dialog.dismiss() }
 
         listView.setOnItemClickListener { _, _, pos, _ ->
-            val app = filteredApps[pos]
-            val pkg = app.packageName
-            val label = pm.getApplicationLabel(app).toString()
+            val item = filteredItems[pos]
+            val pkg = item.info.packageName
+            val label = item.label
             dialog.dismiss()
 
             showSelectPresetForAppDialog(pkg, label)
@@ -1417,6 +1423,26 @@ class StudioEqualizerActivity : AppCompatActivity() {
         val width = (resources.displayMetrics.widthPixels * 0.94).toInt()
         val height = (resources.displayMetrics.heightPixels * 0.88).toInt()
         dialog.window?.setLayout(width, height)
+
+        thread {
+            val apps = cachedInstalledApps ?: pm.getInstalledApplications(PackageManager.GET_META_DATA).filter {
+                (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                pm.getLaunchIntentForPackage(it.packageName) != null
+            }.also { cachedInstalledApps = it }
+
+            val loaded = apps.map { app ->
+                val label = try { pm.getApplicationLabel(app).toString() } catch (_: Exception) { app.packageName }
+                val icon = try { pm.getApplicationIcon(app) } catch (_: Exception) { null }
+                PickerAppItem(app, label, icon)
+            }.sortedBy { it.label.lowercase(Locale.ROOT) }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                allItems.clear()
+                allItems.addAll(loaded)
+                applyFilter(etSearch.text?.toString() ?: "")
+            }
+        }
     }
 
     private fun showSelectPresetForAppDialog(packageName: String, appName: String) {

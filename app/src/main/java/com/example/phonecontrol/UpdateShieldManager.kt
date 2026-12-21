@@ -78,89 +78,125 @@ object UpdateShieldManager {
         }
     }
 
+    private val detachLock = Any()
+
     fun detachPackages(context: Context, packageNames: List<String>): Boolean {
         if (packageNames.isEmpty()) return true
-        return try {
-            val checkRes = ShellUtils.runAsRootMm("[ -f $LOCAL_APP_STATE_DB ] && echo 'EXISTS'").output
-            if (!checkRes.contains("EXISTS")) {
-                Log.w(TAG, "Play Store localappstate.db not found at $LOCAL_APP_STATE_DB: $checkRes")
-            }
+        synchronized(detachLock) {
+            return try {
+                // Force-stop Play Store BEFORE staging/modifying DBs to prevent concurrent writes & WAL corruption
+                ShellUtils.runAsRootMm("am force-stop com.android.vending")
 
-            val vendingUid = ShellUtils.runAsRootMm("stat -c '%u' $VENDING_DIR").output.trim().ifBlank { "10168" }
-
-            val cacheDir = File(context.cacheDir, "update_shield")
-            cacheDir.mkdirs()
-
-            // 1. Purge localappstate.db (main app registration & state)
-            purgeDatabase(cacheDir, "localappstate.db", vendingUid) { db ->
-                for (pkg in packageNames) {
-                    try { db.execSQL("DELETE FROM appstate WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
-                    try { db.execSQL("DELETE FROM auto_update WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                val checkRes = ShellUtils.runAsRootMm("[ -f $LOCAL_APP_STATE_DB ] && echo 'EXISTS'").output
+                if (!checkRes.contains("EXISTS")) {
+                    Log.w(TAG, "Play Store localappstate.db not found at $LOCAL_APP_STATE_DB: $checkRes")
                 }
-            }
 
-            // 2. Purge auto_update.db (standalone auto update database)
-            purgeDatabase(cacheDir, "auto_update.db", vendingUid) { db ->
-                val cursor = try { db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null) } catch (e: Exception) { null }
-                val tables = mutableListOf<String>()
-                cursor?.use {
-                    while (it.moveToNext()) {
-                        tables.add(it.getString(0))
+                val vendingUid = ShellUtils.runAsRootMm("stat -c '%u' $VENDING_DIR").output.trim().toIntOrNull()?.takeIf { it > 0 }
+                if (vendingUid == null) {
+                    Log.e(TAG, "Invalid or unavailable Play Store UID at $VENDING_DIR; aborting detach")
+                    return false
+                }
+
+                val cacheDir = File(context.cacheDir, "update_shield")
+                cacheDir.mkdirs()
+
+                // 1. Purge localappstate.db (main app registration & state)
+                purgeDatabase(cacheDir, "localappstate.db", vendingUid) { db ->
+                    for (pkg in packageNames) {
+                        try { db.execSQL("DELETE FROM appstate WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                        try { db.execSQL("DELETE FROM auto_update WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
                     }
                 }
-                for (pkg in packageNames) {
-                    for (tbl in tables) {
-                        try { db.execSQL("DELETE FROM $tbl WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
-                        try { db.execSQL("DELETE FROM $tbl WHERE doc_id = ?", arrayOf(pkg)) } catch (e: Exception) {}
+
+                // 2. Purge auto_update.db (standalone auto update database)
+                purgeDatabase(cacheDir, "auto_update.db", vendingUid) { db ->
+                    val cursor = try { db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null) } catch (e: Exception) { null }
+                    val tables = mutableListOf<String>()
+                    cursor?.use {
+                        while (it.moveToNext()) {
+                            tables.add(it.getString(0))
+                        }
+                    }
+                    for (pkg in packageNames) {
+                        for (tbl in tables) {
+                            try { db.execSQL("DELETE FROM $tbl WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                            try { db.execSQL("DELETE FROM $tbl WHERE doc_id = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                        }
                     }
                 }
-            }
 
-            // 3. Purge library.db (library ownership records)
-            purgeDatabase(cacheDir, "library.db", vendingUid) { db ->
-                for (pkg in packageNames) {
-                    try { db.execSQL("DELETE FROM ownership WHERE doc_id = ?", arrayOf(pkg)) } catch (e: Exception) {}
-                    try { db.execSQL("DELETE FROM auto_update WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                // 3. Purge library.db (library ownership records)
+                purgeDatabase(cacheDir, "library.db", vendingUid) { db ->
+                    for (pkg in packageNames) {
+                        try { db.execSQL("DELETE FROM ownership WHERE doc_id = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                        try { db.execSQL("DELETE FROM auto_update WHERE package_name = ?", arrayOf(pkg)) } catch (e: Exception) {}
+                    }
                 }
-            }
 
-            // 4. Force-stop Play Store so it drops memory cache and re-syncs state
-            ShellUtils.runAsRootMm("am force-stop com.android.vending")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "detachPackages failed", e)
-            false
+                // 4. Force-stop Play Store so it drops memory cache and re-syncs state
+                ShellUtils.runAsRootMm("am force-stop com.android.vending")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "detachPackages failed", e)
+                false
+            }
         }
     }
 
-    private fun purgeDatabase(cacheDir: File, dbName: String, vendingUid: String, operation: (SQLiteDatabase) -> Unit) {
+    private fun purgeDatabase(cacheDir: File, dbName: String, vendingUid: Int, operation: (SQLiteDatabase) -> Unit) {
+        val stagedDb = File(cacheDir, dbName)
+        val stagedWal = File(cacheDir, "$dbName-wal")
+        val stagedShm = File(cacheDir, "$dbName-shm")
+        val stagedJournal = File(cacheDir, "$dbName-journal")
         try {
             val dbPath = "$VENDING_DB_DIR/$dbName"
-            val existsRes = ShellUtils.runAsRootMm("[ -f $dbPath ] && echo 'EXISTS'").output
+            val qDbPath = ShellUtils.shellQuote(dbPath)
+            val existsRes = ShellUtils.runAsRootMm("[ -f $qDbPath ] && echo 'EXISTS'").output
             if (!existsRes.contains("EXISTS")) return
 
-            val stagedDb = File(cacheDir, dbName)
-            ShellUtils.runAsRootMm("cp $dbPath* ${cacheDir.absolutePath}/ && chmod 666 ${stagedDb.absolutePath}*")
+            val myUid = android.os.Process.myUid()
+            val qCacheDir = ShellUtils.shellQuote(cacheDir.absolutePath)
+            val qStaged = ShellUtils.shellQuote(stagedDb.absolutePath)
+            val qStagedWal = ShellUtils.shellQuote(stagedWal.absolutePath)
+            val qStagedShm = ShellUtils.shellQuote(stagedShm.absolutePath)
+            val qStagedJournal = ShellUtils.shellQuote(stagedJournal.absolutePath)
+            val qVendingDbDir = ShellUtils.shellQuote(VENDING_DB_DIR)
+
+            // Clean any stale staged DB and WAL/SHM/journal files before copying
+            ShellUtils.runAsRootMm("rm -f $qStaged $qStagedWal $qStagedShm $qStagedJournal")
+            val stageRes = ShellUtils.runAsRootMm("cp $qDbPath* $qCacheDir/ && chown $myUid:$myUid $qStaged* && chmod 600 $qStaged*")
+            if (!stageRes.isSuccess) {
+                Log.e(TAG, "Failed to stage database $dbName: ${stageRes.output}")
+                return
+            }
 
             if (stagedDb.exists()) {
                 try {
                     val db = SQLiteDatabase.openDatabase(stagedDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
-                    operation(db)
-                    db.close()
+                    try {
+                        operation(db)
+                    } finally {
+                        try { db.close() } catch (_: Exception) {}
+                    }
 
                     ShellUtils.runAsRootMm(
-                        "cp ${stagedDb.absolutePath}* $VENDING_DB_DIR/ && " +
-                        "chown -R $vendingUid:$vendingUid $VENDING_DB_DIR/ && " +
-                        "chmod 660 $dbPath*"
+                        "rm -f ${ShellUtils.shellQuote("$dbPath-wal")} ${ShellUtils.shellQuote("$dbPath-shm")} ${ShellUtils.shellQuote("$dbPath-journal")} && " +
+                        "cp $qStaged* $qVendingDbDir/ && " +
+                        "chown -R $vendingUid:$vendingUid $qVendingDbDir/ && " +
+                        "chmod 660 $qDbPath* && " +
+                        "restorecon -R $qVendingDbDir"
                     )
                 } catch (e: Exception) {
                     Log.e(TAG, "Error purging database $dbName: ${e.message}")
-                } finally {
-                    try { stagedDb.delete() } catch (e: Exception) {}
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "purgeDatabase error for $dbName", e)
+        } finally {
+            for (f in listOf(stagedDb, stagedWal, stagedShm, stagedJournal)) {
+                try { f.delete() } catch (_: Exception) {}
+            }
         }
     }
 

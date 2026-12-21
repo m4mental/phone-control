@@ -46,7 +46,7 @@ object WirelessAdbManager {
 
         // If currently running and not suspended, re-apply port to adbd immediately
         if (isEnabled(context) && !isSuspended(context)) {
-            ShellUtils.fastCmd("setprop service.adb.tcp.port $port; stop adbd; start adbd")
+            ShellUtils.runAsRoot("setprop service.adb.tcp.port $port; stop adbd; start adbd", 5000)
         }
         WirelessAdbTileService.updateTile(context)
         return true
@@ -60,11 +60,71 @@ object WirelessAdbManager {
             if (!result.isNullOrBlank()) return result.trim()
         } catch (e: Exception) {}
 
+        var process: Process? = null
+        var inReader: java.io.BufferedReader? = null
+        var errReader: java.io.BufferedReader? = null
         try {
-            val process = Runtime.getRuntime().exec(arrayOf("getprop", key))
-            val out = process.inputStream.bufferedReader().use { it.readText().trim() }
-            if (out.isNotBlank()) return out
-        } catch (e: Exception) {}
+            val p = Runtime.getRuntime().exec(arrayOf("getprop", key))
+            process = p
+            val outBuf = StringBuilder()
+            val stdoutThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    val r = p.inputStream.bufferedReader()
+                    inReader = r
+                    outBuf.append(r.readText())
+                } catch (_: Exception) {}
+            }
+            val stderrThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    val er = p.errorStream.bufferedReader()
+                    errReader = er
+                    while (er.readLine() != null) {}
+                } catch (_: Exception) {}
+            }
+            val finished = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                p.waitFor(1000, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } else {
+                val waiter = kotlin.concurrent.thread(isDaemon = true) {
+                    try { p.waitFor() } catch (_: Exception) {}
+                }
+                waiter.join(1000)
+                !waiter.isAlive
+            }
+            if (!finished) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    p.destroyForcibly()
+                } else {
+                    p.destroy()
+                }
+                stdoutThread.interrupt()
+                stderrThread.interrupt()
+            } else {
+                stdoutThread.join(500)
+                stderrThread.join(500)
+                val out = outBuf.toString().trim()
+                if (out.isNotBlank()) return out
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { inReader?.close() } catch (_: Exception) {}
+            try { errReader?.close() } catch (_: Exception) {}
+            try { process?.inputStream?.close() } catch (_: Exception) {}
+            try { process?.errorStream?.close() } catch (_: Exception) {}
+            try { process?.outputStream?.close() } catch (_: Exception) {}
+            try {
+                if (process != null) {
+                    try {
+                        process.exitValue()
+                    } catch (_: IllegalThreadStateException) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            process.destroyForcibly()
+                        } else {
+                            process.destroy()
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
 
         return ShellUtils.fastCmdResult("getprop $key", 1000).trim().takeIf { !it.startsWith("ERROR") } ?: defValue
     }
@@ -117,10 +177,10 @@ object WirelessAdbManager {
                 for (intf in interfaces) {
                     try {
                         val name = intf.name.lowercase()
-                        val isTarget = name.contains("ap") || name.contains("swlan") || name.contains("softap") ||
-                                       name.contains("rndis") || name.contains("wlan") || name.contains("eth") || name.contains("usb")
+                        val isTarget = name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") ||
+                                       name.startsWith("rndis") || name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("usb")
                         if (!isTarget) continue
-                        if (intf.isLoopback) continue
+                        if (!intf.isUp || intf.isLoopback) continue
 
                         for (addr in intf.inetAddresses) {
                             if (!addr.isLoopbackAddress && addr is Inet4Address) {
@@ -153,7 +213,7 @@ object WirelessAdbManager {
     @Synchronized
     fun enable(context: Context): String {
         val port = getPort(context)
-        ShellUtils.fastCmd("setprop service.adb.tcp.port $port; stop adbd; start adbd")
+        ShellUtils.runAsRoot("setprop service.adb.tcp.port $port; stop adbd; start adbd", 5000)
         context.getSharedPreferences("prefs", Context.MODE_PRIVATE).edit()
             .putBoolean(PREF_KEY, true)
             .putBoolean(PREF_SUSPENDED, false)
@@ -167,7 +227,7 @@ object WirelessAdbManager {
      */
     @Synchronized
     fun disable(context: Context): Boolean {
-        ShellUtils.fastCmd("setprop service.adb.tcp.port -1; stop adbd; start adbd")
+        ShellUtils.runAsRoot("setprop service.adb.tcp.port -1; stop adbd; start adbd", 5000)
         context.getSharedPreferences("prefs", Context.MODE_PRIVATE).edit()
             .putBoolean(PREF_KEY, false)
             .putBoolean(PREF_SUSPENDED, false)
@@ -182,7 +242,7 @@ object WirelessAdbManager {
     @Synchronized
     fun suspendPort(context: Context) {
         if (!isEnabled(context)) return
-        ShellUtils.fastCmd("setprop service.adb.tcp.port -1; stop adbd; start adbd")
+        ShellUtils.runAsRoot("setprop service.adb.tcp.port -1; stop adbd; start adbd", 5000)
         context.getSharedPreferences("prefs", Context.MODE_PRIVATE).edit()
             .putBoolean(PREF_SUSPENDED, true)
             .apply()
@@ -199,7 +259,7 @@ object WirelessAdbManager {
         val port = getPort(context)
         val currentProp = getSystemProperty("service.adb.tcp.port")
         if (currentProp != port.toString()) {
-            ShellUtils.fastCmd("setprop service.adb.tcp.port $port; stop adbd; start adbd")
+            ShellUtils.runAsRoot("setprop service.adb.tcp.port $port; stop adbd; start adbd", 5000)
         }
         context.getSharedPreferences("prefs", Context.MODE_PRIVATE).edit()
             .putBoolean(PREF_SUSPENDED, false)
@@ -218,7 +278,7 @@ object WirelessAdbManager {
             if (isAutoSleepEnabled(context) && !isLocalNetworkActive(context)) {
                 suspendPort(context)
             } else {
-                ShellUtils.fastCmd("setprop service.adb.tcp.port $port; stop adbd; start adbd")
+                ShellUtils.runAsRoot("setprop service.adb.tcp.port $port; stop adbd; start adbd", 5000)
                 context.getSharedPreferences("prefs", Context.MODE_PRIVATE).edit()
                     .putBoolean(PREF_SUSPENDED, false)
                     .apply()
@@ -240,16 +300,17 @@ object WirelessAdbManager {
 
             for (intf in interfaces) {
                 try {
+                    if (!intf.isUp || intf.isLoopback) continue
                     val name = intf.name.lowercase()
                     for (addr in intf.inetAddresses) {
                         if (!addr.isLoopbackAddress && addr is Inet4Address) {
                             val host = addr.hostAddress ?: continue
                             if (host.startsWith("127.") || host.startsWith("169.254.") || host == "0.0.0.0") continue
-                            if (name.contains("ap") || name.contains("swlan") || name.contains("softap") || name.contains("rndis")) {
+                            if (name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") || name.startsWith("rndis")) {
                                 hotspotIp = host
-                            } else if (name.contains("wlan")) {
+                            } else if (name.startsWith("wlan")) {
                                 wifiIp = host
-                            } else if (name.contains("eth") || name.contains("usb")) {
+                            } else if (name.startsWith("eth") || name.startsWith("usb")) {
                                 ethernetIp = host
                             }
                         }

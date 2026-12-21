@@ -295,12 +295,14 @@ class AppExtractorActivity : AppCompatActivity() {
         thread {
             val result = AppExtractorManager.backupAppWithData(this, app) { progressMsg ->
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     progressDialog.setMessage(progressMsg)
                 }
             }
 
             runOnUiThread {
-                progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { progressDialog.dismiss() } catch (_: Exception) {}
                 if (result.success && result.outputPath != null) {
                     showExtractionSuccessDialog(app, result.outputPath)
                 } else {
@@ -339,15 +341,18 @@ class AppExtractorActivity : AppCompatActivity() {
         thread {
             val result = AppExtractorManager.extractApp(this, app) { progressMsg ->
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     progressDialog.setMessage(progressMsg)
                 }
             }
 
             runOnUiThread {
-                progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { progressDialog.dismiss() } catch (_: Exception) {}
                 if (result.success && result.outputPath != null) {
-                    if (autoShare) {
-                        shareFile(File(result.outputPath))
+                    val outFile = File(result.outputPath)
+                    if (autoShare && !outFile.isDirectory) {
+                        shareFile(outFile)
                     } else {
                         showExtractionSuccessDialog(app, result.outputPath)
                     }
@@ -376,6 +381,7 @@ class AppExtractorActivity : AppCompatActivity() {
 
             for ((index, app) in apps.withIndex()) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     progressDialog.setMessage("Extracting (${index + 1}/${apps.size}):\n${app.appName}")
                 }
                 val res = AppExtractorManager.extractApp(this, app) { /* per-file progress */ }
@@ -387,7 +393,8 @@ class AppExtractorActivity : AppCompatActivity() {
             }
 
             runOnUiThread {
-                progressDialog.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { progressDialog.dismiss() } catch (_: Exception) {}
                 adapter.setMultiSelectMode(false)
                 updateMultiSelectUi(false)
 
@@ -404,21 +411,24 @@ class AppExtractorActivity : AppCompatActivity() {
     }
 
     private fun showExtractionSuccessDialog(app: AppExtractorManager.AppItem, filePath: String) {
+        if (isFinishing || isDestroyed) return
         val file = File(filePath)
         val sizeBytes = if (file.isDirectory) AppExtractorManager.getFolderSize(file) else file.length()
         val fileSize = AppExtractorManager.formatSize(sizeBytes)
 
-        MaterialAlertDialogBuilder(this)
+        val builder = MaterialAlertDialogBuilder(this)
             .setTitle("🎉 Extraction Completed!")
             .setMessage("File saved to:\n$filePath\n\nSize: $fileSize")
-            .setPositiveButton("SHARE") { _, _ ->
-                shareFile(file)
-            }
             .setNeutralButton("OPEN FOLDER") { _, _ ->
-                openFolder(file.parentFile ?: File(AppExtractorManager.EXTRACT_DIR))
+                openFolder(if (file.isDirectory) file else (file.parentFile ?: File(AppExtractorManager.EXTRACT_DIR)))
             }
             .setNegativeButton("DONE", null)
-            .show()
+        if (!file.isDirectory) {
+            builder.setPositiveButton("SHARE") { _, _ ->
+                shareFile(file)
+            }
+        }
+        builder.show()
     }
 
     private fun shareFile(file: File) {
@@ -441,9 +451,10 @@ class AppExtractorActivity : AppCompatActivity() {
 
     private fun openFolder(folder: File) {
         try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", folder)
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse(folder.absolutePath), "resource/folder")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                setDataAndType(uri, "resource/folder")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
         } catch (e: Exception) {

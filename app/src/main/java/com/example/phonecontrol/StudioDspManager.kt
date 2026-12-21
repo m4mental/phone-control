@@ -10,6 +10,9 @@ import android.media.audiofx.PresetReverb
 import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.log10
 
 /**
  * High-Precision Studio DSP Audio Engine.
@@ -23,6 +26,7 @@ object StudioDspManager {
 
     private const val TAG = "StudioDspManager"
     private const val GLOBAL_AUDIO_SESSION = 0
+    private const val MAX_ACTIVE_SESSIONS = 8
     private var appContext: Context? = null
 
     // Global session effects (AudioSession 0)
@@ -33,11 +37,12 @@ object StudioDspManager {
     private var presetReverb: PresetReverb? = null
 
     // Player-specific session effects
-    private val sessionDynamicsMap = mutableMapOf<Int, DynamicsProcessing>()
-    private val sessionEqualizerMap = mutableMapOf<Int, Equalizer>()
-    private val sessionBassBoostMap = mutableMapOf<Int, BassBoost>()
-    private val sessionVirtualizerMap = mutableMapOf<Int, Virtualizer>()
-    private val sessionReverbMap = mutableMapOf<Int, PresetReverb>()
+    private val sessionDynamicsMap = ConcurrentHashMap<Int, DynamicsProcessing>()
+    private val sessionEqualizerMap = ConcurrentHashMap<Int, Equalizer>()
+    private val sessionBassBoostMap = ConcurrentHashMap<Int, BassBoost>()
+    private val sessionVirtualizerMap = ConcurrentHashMap<Int, Virtualizer>()
+    private val sessionReverbMap = ConcurrentHashMap<Int, PresetReverb>()
+    private val sessionOrder = ArrayDeque<Int>()
 
     @Volatile private var isInitialized = false
     @Volatile private var isCurrentlyEnabled = false
@@ -80,8 +85,8 @@ object StudioDspManager {
             // 1. Initialize BassBoost, Virtualizer & PresetReverb on Global Session
             try {
                 bassBoost = BassBoost(100, GLOBAL_AUDIO_SESSION).apply {
-                    val strength = PowerampPresetManager.getDynamicSystemIntensity(context)
-                    setStrength(strength.toShort())
+                    val strength = PowerampPresetManager.getBassBoostStrength(context)
+                    setStrength(strength.coerceIn(0, 1000).toShort())
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "BassBoost init fallback: ${e.message}")
@@ -170,6 +175,12 @@ object StudioDspManager {
         try {
             ensureInitialized(context)
 
+            while (sessionOrder.size >= MAX_ACTIVE_SESSIONS) {
+                val oldestSession = sessionOrder.removeFirst()
+                Log.d(TAG, "Evicting oldest audio session $oldestSession (cap=$MAX_ACTIVE_SESSIONS)")
+                onAudioSessionClosed(oldestSession)
+            }
+
             // 1. Attach DynamicsProcessing to player-specific session
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 try {
@@ -203,22 +214,23 @@ object StudioDspManager {
             }
 
             // 3. Attach BassBoost, Virtualizer, Reverb (Priority 100)
-            if (PowerampPresetManager.isDynamicSystemEnabled(context)) {
+            val bbStrength = PowerampPresetManager.getBassBoostStrength(context)
+            if (bbStrength > 0) {
                 try {
                     val bb = BassBoost(100, sessionId).apply {
-                        val strength = PowerampPresetManager.getDynamicSystemIntensity(context)
-                        setStrength(strength.toShort())
+                        setStrength(bbStrength.coerceIn(0, 1000).toShort())
                         enabled = isCurrentlyEnabled
                     }
                     sessionBassBoostMap[sessionId] = bb
                 } catch (e: Exception) {}
             }
 
-            if (PowerampPresetManager.isSurroundEnabled(context)) {
+            val surroundOn = PowerampPresetManager.isSurroundEnabled(context)
+            val crossfeedOn = PowerampPresetManager.isCrossfeedEnabled(context)
+            if (surroundOn || crossfeedOn) {
                 try {
                     val virt = Virtualizer(100, sessionId).apply {
-                        val strength = PowerampPresetManager.getSurroundStrength(context)
-                        setStrength(strength.toShort())
+                        setStrength(getEffectiveVirtualizerStrength(context))
                         enabled = isCurrentlyEnabled
                     }
                     sessionVirtualizerMap[sessionId] = virt
@@ -235,6 +247,16 @@ object StudioDspManager {
                 } catch (e: Exception) {}
             }
 
+            if (sessionDynamicsMap.containsKey(sessionId) ||
+                sessionEqualizerMap.containsKey(sessionId) ||
+                sessionBassBoostMap.containsKey(sessionId) ||
+                sessionVirtualizerMap.containsKey(sessionId) ||
+                sessionReverbMap.containsKey(sessionId)
+            ) {
+                sessionOrder.remove(sessionId)
+                sessionOrder.addLast(sessionId)
+            }
+
             // Sync current active preset curves to new session
             val activePreset = PowerampPresetManager.getPresetByName(context, PowerampPresetManager.getActivePresetName(context))
             if (activePreset != null) {
@@ -249,29 +271,26 @@ object StudioDspManager {
     fun onAudioSessionClosed(sessionId: Int) {
         if (sessionId <= 0 || sessionId == GLOBAL_AUDIO_SESSION) return
         Log.d(TAG, "🔌 Detaching Studio DSP from Session: $sessionId")
-        try {
-            sessionDynamicsMap.remove(sessionId)?.apply {
-                enabled = false
-                release()
-            }
-            sessionEqualizerMap.remove(sessionId)?.apply {
-                enabled = false
-                release()
-            }
-            sessionBassBoostMap.remove(sessionId)?.apply {
-                enabled = false
-                release()
-            }
-            sessionVirtualizerMap.remove(sessionId)?.apply {
-                enabled = false
-                release()
-            }
-            sessionReverbMap.remove(sessionId)?.apply {
-                enabled = false
-                release()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error cleaning up session $sessionId: ${e.message}")
+        sessionOrder.remove(sessionId)
+        sessionDynamicsMap.remove(sessionId)?.let {
+            try { it.enabled = false } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        sessionEqualizerMap.remove(sessionId)?.let {
+            try { it.enabled = false } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        sessionBassBoostMap.remove(sessionId)?.let {
+            try { it.enabled = false } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        sessionVirtualizerMap.remove(sessionId)?.let {
+            try { it.enabled = false } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
+        }
+        sessionReverbMap.remove(sessionId)?.let {
+            try { it.enabled = false } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
         }
     }
 
@@ -282,18 +301,43 @@ object StudioDspManager {
         PowerampPresetManager.setMasterEnabled(context, enabled)
 
         try {
-            dynamicsProcessing?.enabled = enabled
-            standardEqualizer?.enabled = enabled
-            bassBoost?.enabled = enabled && PowerampPresetManager.isDynamicSystemEnabled(context)
-            virtualizer?.enabled = enabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context))
-            presetReverb?.enabled = enabled && PowerampPresetManager.isReverbEnabled(context)
+            val bbStrength = PowerampPresetManager.getBassBoostStrength(context)
+            val bbEnabled = enabled && bbStrength > 0
+            val virtEnabled = enabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context))
+            val virtStrength = getEffectiveVirtualizerStrength(context)
+            val revEnabled = enabled && PowerampPresetManager.isReverbEnabled(context)
+            val revPreset = PowerampPresetManager.getReverbPreset(context)
 
-            // Also update all attached player sessions
-            sessionDynamicsMap.values.forEach { try { it.enabled = enabled } catch (e: Exception) {} }
-            sessionEqualizerMap.values.forEach { try { it.enabled = enabled } catch (e: Exception) {} }
-            sessionBassBoostMap.values.forEach { try { it.enabled = enabled && PowerampPresetManager.isDynamicSystemEnabled(context) } catch (e: Exception) {} }
-            sessionVirtualizerMap.values.forEach { try { it.enabled = enabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context)) } catch (e: Exception) {} }
-            sessionReverbMap.values.forEach { try { it.enabled = enabled && PowerampPresetManager.isReverbEnabled(context) } catch (e: Exception) {} }
+            try { dynamicsProcessing?.enabled = enabled } catch (_: Exception) {}
+            try { standardEqualizer?.enabled = enabled } catch (_: Exception) {}
+            try {
+                bassBoost?.let {
+                    it.setStrength(bbStrength.coerceIn(0, 1000).toShort())
+                    it.enabled = bbEnabled
+                }
+            } catch (_: Exception) {}
+            try {
+                virtualizer?.let {
+                    it.setStrength(virtStrength)
+                    it.enabled = virtEnabled
+                }
+            } catch (_: Exception) {}
+            try {
+                presetReverb?.let {
+                    it.preset = revPreset
+                    it.enabled = revEnabled
+                }
+            } catch (_: Exception) {}
+
+            // Also update (and lazily attach) all player sessions
+            sessionDynamicsMap.values.forEach { try { it.enabled = enabled } catch (_: Exception) {} }
+            sessionEqualizerMap.values.forEach { try { it.enabled = enabled } catch (_: Exception) {} }
+            if (bbEnabled) ensureSessionBassBoostsAttached(bbStrength.coerceIn(0, 1000).toShort(), true)
+            sessionBassBoostMap.values.forEach { try { it.setStrength(bbStrength.coerceIn(0, 1000).toShort()); it.enabled = bbEnabled } catch (_: Exception) {} }
+            if (virtEnabled) ensureSessionVirtualizersAttached(virtStrength, true)
+            sessionVirtualizerMap.values.forEach { try { it.setStrength(virtStrength); it.enabled = virtEnabled } catch (_: Exception) {} }
+            if (revEnabled) ensureSessionReverbsAttached(revPreset, true)
+            sessionReverbMap.values.forEach { try { it.preset = revPreset; it.enabled = revEnabled } catch (_: Exception) {} }
 
             updateMbc(context)
             StudioEqualizerTileService.updateTileState(context)
@@ -319,17 +363,29 @@ object StudioDspManager {
             isAsleep = true
         }
         try {
-            dynamicsProcessing?.enabled = targetEnabled
-            standardEqualizer?.enabled = targetEnabled
-            bassBoost?.enabled = targetEnabled && PowerampPresetManager.isDynamicSystemEnabled(context)
-            virtualizer?.enabled = targetEnabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context))
-            presetReverb?.enabled = targetEnabled && PowerampPresetManager.isReverbEnabled(context)
+            val bbStrength = PowerampPresetManager.getBassBoostStrength(context)
+            val bbEnabled = targetEnabled && bbStrength > 0
+            val virtEnabled = targetEnabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context))
+            val virtStrength = getEffectiveVirtualizerStrength(context)
+            val revEnabled = targetEnabled && PowerampPresetManager.isReverbEnabled(context)
+            val revPreset = PowerampPresetManager.getReverbPreset(context)
 
-            sessionDynamicsMap.values.forEach { try { it.enabled = targetEnabled } catch (e: Exception) {} }
-            sessionEqualizerMap.values.forEach { try { it.enabled = targetEnabled } catch (e: Exception) {} }
-            sessionBassBoostMap.values.forEach { try { it.enabled = targetEnabled && PowerampPresetManager.isDynamicSystemEnabled(context) } catch (e: Exception) {} }
-            sessionVirtualizerMap.values.forEach { try { it.enabled = targetEnabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context)) } catch (e: Exception) {} }
-            sessionReverbMap.values.forEach { try { it.enabled = targetEnabled && PowerampPresetManager.isReverbEnabled(context) } catch (e: Exception) {} }
+            try { dynamicsProcessing?.enabled = targetEnabled } catch (_: Exception) {}
+            try { standardEqualizer?.enabled = targetEnabled } catch (_: Exception) {}
+            try { bassBoost?.enabled = bbEnabled } catch (_: Exception) {}
+            try {
+                virtualizer?.let {
+                    it.setStrength(virtStrength)
+                    it.enabled = virtEnabled
+                }
+            } catch (_: Exception) {}
+            try { presetReverb?.enabled = revEnabled } catch (_: Exception) {}
+
+            sessionDynamicsMap.values.forEach { try { it.enabled = targetEnabled } catch (_: Exception) {} }
+            sessionEqualizerMap.values.forEach { try { it.enabled = targetEnabled } catch (_: Exception) {} }
+            sessionBassBoostMap.values.forEach { try { it.enabled = bbEnabled } catch (_: Exception) {} }
+            sessionVirtualizerMap.values.forEach { try { it.setStrength(virtStrength); it.enabled = virtEnabled } catch (_: Exception) {} }
+            sessionReverbMap.values.forEach { try { it.enabled = revEnabled } catch (_: Exception) {} }
 
             Log.d(TAG, "Studio DSP Bypass set to: $bypass (Active: $targetEnabled)")
             context.sendBroadcast(android.content.Intent("com.example.phonecontrol.UPDATE_UI").setPackage(context.packageName))
@@ -349,9 +405,9 @@ object StudioDspManager {
         // 1. Apply Preamp Gain with Auto Safe-Preamp Headroom calculation
         updateInputGains(context)
 
-        // 2. Apply Shelf and Peaking Bands
+        // 2. Apply Shelf and Peaking Bands (skip LPF=4 / HPF=5 when mapping peaking octave bands)
         val shelfBands = preset.bands.filter { it.type == 0 || it.type == 1 }
-        val peakingBands = preset.bands.filter { it.type != 0 && it.type != 1 }
+        val peakingBands = preset.bands.filter { it.type != 0 && it.type != 1 && it.type != 4 && it.type != 5 }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             dynamicsProcessing?.let { applyDpBandsToEngine(it, shelfBands, peakingBands) }
@@ -391,6 +447,7 @@ object StudioDspManager {
 
     private fun applyDpBandsToEngine(dp: DynamicsProcessing, shelfBands: List<EqualizerBand>, peakingBands: List<EqualizerBand>) {
         try {
+            val truePeakingBands = peakingBands.filter { it.type != 4 && it.type != 5 }
             for (ch in 0..1) {
                 // A. Apply Pre-EQ Shelves
                 val preEq = DynamicsProcessing.Eq(true, true, 2)
@@ -413,7 +470,7 @@ object StudioDspManager {
                 val postEq = DynamicsProcessing.Eq(true, true, 10)
                 for (i in 0 until 10) {
                     val targetFreq = PowerampPresetManager.STANDARD_FREQUENCIES.getOrElse(i) { 1000 }
-                    val matchedBand = peakingBands.minByOrNull { Math.abs(it.frequency - targetFreq) }
+                    val matchedBand = truePeakingBands.minByOrNull { abs(it.frequency - targetFreq) }
                     val bandGain = matchedBand?.gain ?: 0.0f
 
                     postEq.getBand(i).apply {
@@ -423,19 +480,9 @@ object StudioDspManager {
                     }
                 }
                 dp.setPostEqByChannelIndex(ch, postEq)
-
-                // C. Brickwall Peak Limiter (Prevents clipping & distortion)
-                val limiter = DynamicsProcessing.Limiter(
-                    true, true,
-                    0,      // inChannel
-                    1.0f,   // attackTime (1ms ultra-fast brickwall)
-                    50.0f,  // releaseTime (50ms transparent release)
-                    10.0f,  // ratio (10:1 hard knee)
-                    -0.5f,  // threshold (-0.5dB ceiling protection)
-                    0.0f    // postGain
-                )
-                dp.setLimiterByChannelIndex(ch, limiter)
             }
+            // C. Keep unified Studio Brickwall Peak Limiter + Makeup Gain
+            applyAntiClippingLimiter(dp)
         } catch (e: Exception) {
             Log.e(TAG, "Error applying DynamicsProcessing bands: ${e.message}")
         }
@@ -498,17 +545,26 @@ object StudioDspManager {
     fun updateInputGains(context: Context? = appContext) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val gain = getEffectivePreamp(context)
+            val balance = currentChannelBalance.coerceIn(-1.0f, 1.0f)
+            val leftAtten = if (balance > 0f) (20.0f * log10((1.0f - balance).coerceAtLeast(0.001f))).coerceAtLeast(-60.0f) else 0.0f
+            val rightAtten = if (balance < 0f) (20.0f * log10((1.0f + balance).coerceAtLeast(0.001f))).coerceAtLeast(-60.0f) else 0.0f
+            val leftGain = gain + leftAtten
+            val rightGain = gain + rightAtten
             try {
-                dynamicsProcessing?.setInputGainAllChannelsTo(gain)
-                sessionDynamicsMap.values.forEach { dp ->
-                    try {
-                        dp.setInputGainAllChannelsTo(gain)
-                    } catch (e: Exception) {}
+                dynamicsProcessing?.let { dp ->
+                    dp.setInputGainbyChannel(0, leftGain)
+                    dp.setInputGainbyChannel(1, rightGain)
                 }
-                Log.d(TAG, "Input Gain updated: base=$currentBasePreamp, effective=$gain dB")
             } catch (e: Exception) {
-                Log.e(TAG, "Error setting input gains: ${e.message}")
+                Log.e(TAG, "Error setting global input gains: ${e.message}")
             }
+            sessionDynamicsMap.values.forEach { dp ->
+                try {
+                    dp.setInputGainbyChannel(0, leftGain)
+                    dp.setInputGainbyChannel(1, rightGain)
+                } catch (_: Exception) {}
+            }
+            Log.d(TAG, "Input Gain updated: base=$currentBasePreamp, L=$leftGain dB, R=$rightGain dB (bal=$balance)")
         }
     }
 
@@ -731,6 +787,89 @@ object StudioDspManager {
         }
     }
 
+    private fun activeSessionIds(): List<Int> {
+        return (sessionDynamicsMap.keys + sessionEqualizerMap.keys).distinct()
+    }
+
+    private fun getEffectiveVirtualizerStrength(context: Context): Short {
+        val surroundOn = PowerampPresetManager.isSurroundEnabled(context)
+        val crossfeedOn = PowerampPresetManager.isCrossfeedEnabled(context)
+        val strength = when {
+            surroundOn && crossfeedOn -> maxOf(
+                PowerampPresetManager.getSurroundStrength(context),
+                (PowerampPresetManager.getCrossfeedLevel(context) * 0.7f).toInt()
+            )
+            surroundOn -> PowerampPresetManager.getSurroundStrength(context)
+            crossfeedOn -> (PowerampPresetManager.getCrossfeedLevel(context) * 0.7f).toInt()
+            else -> 0
+        }
+        return strength.coerceIn(0, 1000).toShort()
+    }
+
+    private fun ensureSessionBassBoostsAttached(strength: Short, enabled: Boolean) {
+        for (sessionId in activeSessionIds()) {
+            if (!sessionBassBoostMap.containsKey(sessionId)) {
+                try {
+                    val bb = BassBoost(100, sessionId).apply {
+                        setStrength(strength)
+                        this.enabled = enabled
+                    }
+                    sessionBassBoostMap[sessionId] = bb
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun ensureSessionVirtualizersAttached(strength: Short, enabled: Boolean) {
+        for (sessionId in activeSessionIds()) {
+            if (!sessionVirtualizerMap.containsKey(sessionId)) {
+                try {
+                    val virt = Virtualizer(100, sessionId).apply {
+                        setStrength(strength)
+                        this.enabled = enabled
+                    }
+                    sessionVirtualizerMap[sessionId] = virt
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun ensureSessionReverbsAttached(preset: Short, enabled: Boolean) {
+        for (sessionId in activeSessionIds()) {
+            if (!sessionReverbMap.containsKey(sessionId)) {
+                try {
+                    val rev = PresetReverb(100, sessionId).apply {
+                        this.preset = preset
+                        this.enabled = enabled
+                    }
+                    sessionReverbMap[sessionId] = rev
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun applyVirtualizerState(context: Context) {
+        val shortStr = getEffectiveVirtualizerStrength(context)
+        val isEngaged = isCurrentlyEnabled && (PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context))
+        try {
+            virtualizer?.apply {
+                setStrength(shortStr)
+                this.enabled = isEngaged
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error setting Virtualizer state: ${e.message}")
+        }
+        if (isEngaged) {
+            ensureSessionVirtualizersAttached(shortStr, true)
+        }
+        sessionVirtualizerMap.values.forEach { virt ->
+            try {
+                virt.setStrength(shortStr)
+                virt.enabled = isEngaged
+            } catch (_: Exception) {}
+        }
+    }
+
     fun setBassBoost(context: Context, strength: Int) {
         PowerampPresetManager.setBassBoostStrength(context, strength)
         val shortStr = strength.coerceIn(0, 1000).toShort()
@@ -740,14 +879,17 @@ object StudioDspManager {
                 setStrength(shortStr)
                 this.enabled = enabled
             }
-            sessionBassBoostMap.values.forEach { bb ->
-                try {
-                    bb.setStrength(shortStr)
-                    bb.enabled = enabled
-                } catch (e: Exception) {}
-            }
         } catch (e: Exception) {
             Log.e(TAG, "Error setting bass boost: ${e.message}")
+        }
+        if (enabled) {
+            ensureSessionBassBoostsAttached(shortStr, true)
+        }
+        sessionBassBoostMap.values.forEach { bb ->
+            try {
+                bb.setStrength(shortStr)
+                bb.enabled = enabled
+            } catch (_: Exception) {}
         }
     }
 
@@ -755,22 +897,7 @@ object StudioDspManager {
     fun setDifferentialSurround(context: Context, enabled: Boolean, strength: Int) {
         PowerampPresetManager.setSurroundEnabled(context, enabled)
         PowerampPresetManager.setSurroundStrength(context, strength)
-        val shortStr = strength.coerceIn(0, 1000).toShort()
-        val isEngaged = isCurrentlyEnabled && (enabled || PowerampPresetManager.isCrossfeedEnabled(context))
-        try {
-            virtualizer?.apply {
-                setStrength(shortStr)
-                this.enabled = isEngaged
-            }
-            sessionVirtualizerMap.values.forEach { virt ->
-                try {
-                    virt.setStrength(shortStr)
-                    virt.enabled = isEngaged
-                } catch (e: Exception) {}
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error setting Differential Surround: ${e.message}")
-        }
+        applyVirtualizerState(context)
     }
 
     // --- Reverberation (Acoustic Space / Hall Reflection) ---
@@ -783,14 +910,17 @@ object StudioDspManager {
                 this.preset = preset
                 this.enabled = isEngaged
             }
-            sessionReverbMap.values.forEach { rev ->
-                try {
-                    rev.preset = preset
-                    rev.enabled = isEngaged
-                } catch (e: Exception) {}
-            }
         } catch (e: Exception) {
             Log.e(TAG, "Error setting Reverberation: ${e.message}")
+        }
+        if (isEngaged) {
+            ensureSessionReverbsAttached(preset, true)
+        }
+        sessionReverbMap.values.forEach { rev ->
+            try {
+                rev.preset = preset
+                rev.enabled = isEngaged
+            } catch (_: Exception) {}
         }
     }
 
@@ -798,21 +928,25 @@ object StudioDspManager {
     fun setDynamicSystem(context: Context, enabled: Boolean, intensity: Int) {
         PowerampPresetManager.setDynamicSystemEnabled(context, enabled)
         PowerampPresetManager.setDynamicSystemIntensity(context, intensity)
-        val shortStr = intensity.coerceIn(0, 1000).toShort()
-        val isEngaged = isCurrentlyEnabled && enabled
+        val bbStrength = PowerampPresetManager.getBassBoostStrength(context)
+        val effectiveStrength = (if (enabled) maxOf(intensity, bbStrength) else bbStrength).coerceIn(0, 1000).toShort()
+        val isEngaged = isCurrentlyEnabled && (enabled || bbStrength > 0)
         try {
             bassBoost?.apply {
-                setStrength(shortStr)
+                setStrength(effectiveStrength)
                 this.enabled = isEngaged
-            }
-            sessionBassBoostMap.values.forEach { bb ->
-                try {
-                    bb.setStrength(shortStr)
-                    bb.enabled = isEngaged
-                } catch (e: Exception) {}
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error setting Dynamic System: ${e.message}")
+        }
+        if (isEngaged) {
+            ensureSessionBassBoostsAttached(effectiveStrength, true)
+        }
+        sessionBassBoostMap.values.forEach { bb ->
+            try {
+                bb.setStrength(effectiveStrength)
+                bb.enabled = isEngaged
+            } catch (_: Exception) {}
         }
     }
 
@@ -831,15 +965,14 @@ object StudioDspManager {
     fun setCrossfeed(context: Context, enabled: Boolean, level: Int) {
         PowerampPresetManager.setCrossfeedEnabled(context, enabled)
         PowerampPresetManager.setCrossfeedLevel(context, level)
-        val str = if (enabled) (level * 0.7f).toInt().coerceIn(0, 1000) else 0
-        setDifferentialSurround(context, enabled || PowerampPresetManager.isSurroundEnabled(context), if (enabled) str else PowerampPresetManager.getSurroundStrength(context))
+        applyVirtualizerState(context)
     }
 
     // --- Channel Balance (-100 to +100) ---
     fun setChannelBalance(context: Context, balance: Int) {
         PowerampPresetManager.setChannelBalance(context, balance)
         currentChannelBalance = balance / 100.0f
-        updateInputGains()
+        updateInputGains(context)
     }
 
     fun setVirtualizer(context: Context, strength: Int) {
@@ -851,22 +984,20 @@ object StudioDspManager {
      * Prevents any idle battery drain when no audio is playing.
      */
     fun pauseDsp() {
-        try {
-            dynamicsProcessing?.enabled = false
-            standardEqualizer?.enabled = false
-            bassBoost?.enabled = false
-            virtualizer?.enabled = false
-            presetReverb?.enabled = false
+        try { dynamicsProcessing?.enabled = false } catch (_: Exception) {}
+        try { standardEqualizer?.enabled = false } catch (_: Exception) {}
+        try { bassBoost?.enabled = false } catch (_: Exception) {}
+        try { virtualizer?.enabled = false } catch (_: Exception) {}
+        try { presetReverb?.enabled = false } catch (_: Exception) {}
 
-            sessionDynamicsMap.values.forEach { try { it.enabled = false } catch (e: Exception) {} }
-            sessionEqualizerMap.values.forEach { try { it.enabled = false } catch (e: Exception) {} }
-            sessionBassBoostMap.values.forEach { try { it.enabled = false } catch (e: Exception) {} }
-            sessionVirtualizerMap.values.forEach { try { it.enabled = false } catch (e: Exception) {} }
-            sessionReverbMap.values.forEach { try { it.enabled = false } catch (e: Exception) {} }
+        sessionDynamicsMap.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+        sessionEqualizerMap.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+        sessionBassBoostMap.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+        sessionVirtualizerMap.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
+        sessionReverbMap.values.forEach { try { it.enabled = false } catch (_: Exception) {} }
 
-            isAsleep = true
-            Log.d(TAG, "Studio DSP put to SLEEP (0% CPU, 0 battery drain)")
-        } catch (e: Exception) {}
+        isAsleep = true
+        Log.d(TAG, "Studio DSP put to SLEEP (0% CPU, 0 battery drain)")
     }
 
     /**
@@ -888,17 +1019,42 @@ object StudioDspManager {
 
         try {
             if (isAsleep) {
-                dynamicsProcessing?.enabled = true
-                standardEqualizer?.enabled = true
-                bassBoost?.enabled = PowerampPresetManager.isDynamicSystemEnabled(context)
-                virtualizer?.enabled = PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context)
-                presetReverb?.enabled = PowerampPresetManager.isReverbEnabled(context)
+                val bbStrength = PowerampPresetManager.getBassBoostStrength(context)
+                val bbEnabled = bbStrength > 0
+                val virtEnabled = PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context)
+                val virtStrength = getEffectiveVirtualizerStrength(context)
+                val revEnabled = PowerampPresetManager.isReverbEnabled(context)
+                val revPreset = PowerampPresetManager.getReverbPreset(context)
 
-                sessionDynamicsMap.values.forEach { try { it.enabled = true } catch (e: Exception) {} }
-                sessionEqualizerMap.values.forEach { try { it.enabled = true } catch (e: Exception) {} }
-                sessionBassBoostMap.values.forEach { try { it.enabled = PowerampPresetManager.isDynamicSystemEnabled(context) } catch (e: Exception) {} }
-                sessionVirtualizerMap.values.forEach { try { it.enabled = PowerampPresetManager.isSurroundEnabled(context) || PowerampPresetManager.isCrossfeedEnabled(context) } catch (e: Exception) {} }
-                sessionReverbMap.values.forEach { try { it.enabled = PowerampPresetManager.isReverbEnabled(context) } catch (e: Exception) {} }
+                try { dynamicsProcessing?.enabled = true } catch (_: Exception) {}
+                try { standardEqualizer?.enabled = true } catch (_: Exception) {}
+                try {
+                    bassBoost?.let {
+                        it.setStrength(bbStrength.coerceIn(0, 1000).toShort())
+                        it.enabled = bbEnabled
+                    }
+                } catch (_: Exception) {}
+                try {
+                    virtualizer?.let {
+                        it.setStrength(virtStrength)
+                        it.enabled = virtEnabled
+                    }
+                } catch (_: Exception) {}
+                try {
+                    presetReverb?.let {
+                        it.preset = revPreset
+                        it.enabled = revEnabled
+                    }
+                } catch (_: Exception) {}
+
+                sessionDynamicsMap.values.forEach { try { it.enabled = true } catch (_: Exception) {} }
+                sessionEqualizerMap.values.forEach { try { it.enabled = true } catch (_: Exception) {} }
+                if (bbEnabled) ensureSessionBassBoostsAttached(bbStrength.coerceIn(0, 1000).toShort(), true)
+                sessionBassBoostMap.values.forEach { try { it.setStrength(bbStrength.coerceIn(0, 1000).toShort()); it.enabled = bbEnabled } catch (_: Exception) {} }
+                if (virtEnabled) ensureSessionVirtualizersAttached(virtStrength, true)
+                sessionVirtualizerMap.values.forEach { try { it.setStrength(virtStrength); it.enabled = virtEnabled } catch (_: Exception) {} }
+                if (revEnabled) ensureSessionReverbsAttached(revPreset, true)
+                sessionReverbMap.values.forEach { try { it.preset = revPreset; it.enabled = revEnabled } catch (_: Exception) {} }
 
                 // Sync current active preset curves to ensure fresh parameters applied on wake
                 val activePreset = PowerampPresetManager.getPresetByName(context, PowerampPresetManager.getActivePresetName(context))
@@ -909,8 +1065,8 @@ object StudioDspManager {
                 isAsleep = false
                 Log.d(TAG, "Studio DSP WOKE UP in 0ms (Active Sessions: ${sessionDynamicsMap.size + 1})")
             } else {
-                if (dynamicsProcessing?.enabled != true) dynamicsProcessing?.enabled = true
-                if (standardEqualizer?.enabled != true) standardEqualizer?.enabled = true
+                try { if (dynamicsProcessing?.enabled != true) dynamicsProcessing?.enabled = true } catch (_: Exception) {}
+                try { if (standardEqualizer?.enabled != true) standardEqualizer?.enabled = true } catch (_: Exception) {}
             }
         } catch (e: Exception) {
             Log.w(TAG, "Error in resumeDsp, recovering with fresh init: ${e.message}")
@@ -920,32 +1076,32 @@ object StudioDspManager {
         }
     }
 
+    @Synchronized
     fun release() {
-        try {
-            dynamicsProcessing?.release()
-            standardEqualizer?.release()
-            bassBoost?.release()
-            virtualizer?.release()
-            presetReverb?.release()
+        try { dynamicsProcessing?.release() } catch (_: Exception) {}
+        try { standardEqualizer?.release() } catch (_: Exception) {}
+        try { bassBoost?.release() } catch (_: Exception) {}
+        try { virtualizer?.release() } catch (_: Exception) {}
+        try { presetReverb?.release() } catch (_: Exception) {}
 
-            sessionDynamicsMap.values.forEach { try { it.release() } catch (e: Exception) {} }
-            sessionEqualizerMap.values.forEach { try { it.release() } catch (e: Exception) {} }
-            sessionBassBoostMap.values.forEach { try { it.release() } catch (e: Exception) {} }
-            sessionVirtualizerMap.values.forEach { try { it.release() } catch (e: Exception) {} }
-            sessionReverbMap.values.forEach { try { it.release() } catch (e: Exception) {} }
+        sessionDynamicsMap.values.forEach { try { it.release() } catch (_: Exception) {} }
+        sessionEqualizerMap.values.forEach { try { it.release() } catch (_: Exception) {} }
+        sessionBassBoostMap.values.forEach { try { it.release() } catch (_: Exception) {} }
+        sessionVirtualizerMap.values.forEach { try { it.release() } catch (_: Exception) {} }
+        sessionReverbMap.values.forEach { try { it.release() } catch (_: Exception) {} }
 
-            sessionDynamicsMap.clear()
-            sessionEqualizerMap.clear()
-            sessionBassBoostMap.clear()
-            sessionVirtualizerMap.clear()
-            sessionReverbMap.clear()
+        sessionDynamicsMap.clear()
+        sessionEqualizerMap.clear()
+        sessionBassBoostMap.clear()
+        sessionVirtualizerMap.clear()
+        sessionReverbMap.clear()
+        sessionOrder.clear()
 
-            dynamicsProcessing = null
-            standardEqualizer = null
-            bassBoost = null
-            virtualizer = null
-            presetReverb = null
-            isInitialized = false
-        } catch (e: Exception) {}
+        dynamicsProcessing = null
+        standardEqualizer = null
+        bassBoost = null
+        virtualizer = null
+        presetReverb = null
+        isInitialized = false
     }
 }

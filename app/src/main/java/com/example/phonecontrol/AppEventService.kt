@@ -34,7 +34,7 @@ class AppEventService : AccessibilityService() {
     private fun ensureLabelMap() {
         val now = System.currentTimeMillis()
         if (now - lastLabelCacheTime > 15000 || appLabelToPackagesMap.isEmpty()) {
-            appLabelToPackagesMap.clear()
+            val newMap = HashMap<String, MutableList<String>>()
             val allFrozen = FreezerManager.getSpecialFreezeApps(this) + FreezerManager.getFrozenApps(this)
             val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
                 android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS or android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES
@@ -48,7 +48,7 @@ class AppEventService : AccessibilityService() {
                     val appInfo = packageManager.getApplicationInfo(realPkg, flags)
                     val l = packageManager.getApplicationLabel(appInfo).toString().trim().lowercase()
                     if (l.isNotEmpty()) {
-                        val list = appLabelToPackagesMap.getOrPut(l) { mutableListOf() }
+                        val list = newMap.getOrPut(l) { mutableListOf() }
                         if (!list.contains(pkg)) list.add(pkg)
                         if (userId != 0) {
                             // Primary user package shares label `l` with the clone
@@ -56,13 +56,14 @@ class AppEventService : AccessibilityService() {
                             // Launcher clone titles: e.g. "WhatsApp (2)", "WhatsApp (clone)", etc.
                             val cloneVariants = listOf("$l (2)", "$l (clone)", "$l (dual)", "$l:999")
                             for (v in cloneVariants) {
-                                val cloneList = appLabelToPackagesMap.getOrPut(v) { mutableListOf() }
+                                val cloneList = newMap.getOrPut(v) { mutableListOf() }
                                 if (!cloneList.contains(pkg)) cloneList.add(pkg)
                             }
                         }
                     }
                 } catch (_: Exception) {}
             }
+            appLabelToPackagesMap = newMap.mapValues { it.value.toList() }
             lastLabelCacheTime = now
         }
     }
@@ -265,11 +266,11 @@ class AppEventService : AccessibilityService() {
     }
 
     companion object {
-        private var lastLabelCacheTime = 0L
-        private val appLabelToPackagesMap = java.util.concurrent.ConcurrentHashMap<String, MutableList<String>>()
+        @Volatile private var lastLabelCacheTime = 0L
+        @Volatile private var appLabelToPackagesMap: Map<String, List<String>> = emptyMap()
 
         fun invalidateLabelCache() {
-            appLabelToPackagesMap.clear()
+            appLabelToPackagesMap = emptyMap()
             lastLabelCacheTime = 0L
         }
 
@@ -292,7 +293,7 @@ class AppEventService : AccessibilityService() {
                     } else {
                         "$currentServices:$serviceComponent"
                     }
-                    ShellUtils.fastCmd("settings put secure enabled_accessibility_services '$updated'")
+                    ShellUtils.fastCmd("settings put secure enabled_accessibility_services ${ShellUtils.shellQuote(updated)}")
                     ShellUtils.fastCmd("settings put secure accessibility_enabled 1")
                 }
             }

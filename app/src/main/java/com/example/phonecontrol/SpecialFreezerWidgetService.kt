@@ -39,7 +39,8 @@ class SpecialFreezerRemoteViewsFactory(private val context: Context) : RemoteVie
             @Suppress("DEPRECATION")
             PackageManager.GET_DISABLED_COMPONENTS or PackageManager.GET_UNINSTALLED_PACKAGES
         }
-        val validApps = finalSet.filter { pkg ->
+        val validApps = finalSet.filter { entry ->
+            val (pkg, _) = FreezerManager.parsePackageKey(entry)
             try {
                 pm.getApplicationInfo(pkg, queryFlags)
                 true
@@ -61,7 +62,8 @@ class SpecialFreezerRemoteViewsFactory(private val context: Context) : RemoteVie
         val views = RemoteViews(context.packageName, R.layout.widget_item_app)
         if (position >= specialFrozenAppsList.size) return views
 
-        val pkg = specialFrozenAppsList[position]
+        val entry = specialFrozenAppsList[position]
+        val (pkg, userId) = FreezerManager.parsePackageKey(entry)
         val pm = context.packageManager
         try {
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -70,16 +72,38 @@ class SpecialFreezerRemoteViewsFactory(private val context: Context) : RemoteVie
                 @Suppress("DEPRECATION")
                 PackageManager.GET_DISABLED_COMPONENTS or PackageManager.GET_UNINSTALLED_PACKAGES
             }
-            
-            val appInfo = pm.getApplicationInfo(pkg, flags)
-            val name = pm.getApplicationLabel(appInfo).toString()
-            val icon = pm.getApplicationIcon(appInfo)
-            
+
+            var name: String? = null
+            var icon: Drawable? = null
+
+            if (userId != 0) {
+                try {
+                    val userManager = context.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+                    val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? android.content.pm.LauncherApps
+                    val targetUser = userManager?.userProfiles?.find {
+                        Regex("""UserHandle\{(\d+)\}""").find(it.toString())?.groupValues?.getOrNull(1)?.toIntOrNull() == userId
+                    }
+                    if (targetUser != null && launcherApps != null) {
+                        val acts = launcherApps.getActivityList(pkg, targetUser)
+                        if (acts.isNotEmpty()) {
+                            name = acts[0].label.toString()
+                            icon = acts[0].getBadgedIcon(0)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (name == null || icon == null) {
+                val appInfo = pm.getApplicationInfo(pkg, flags)
+                if (name == null) name = pm.getApplicationLabel(appInfo).toString()
+                if (icon == null) icon = pm.getApplicationIcon(appInfo)
+            }
+
             views.setTextViewText(R.id.widget_app_name, name)
             views.setImageViewBitmap(R.id.widget_app_icon, drawableToMonochromeBitmap(icon))
-            
+
             val fillInIntent = Intent().apply {
-                putExtra(SpecialFreezerWidgetProvider.EXTRA_PACKAGE_NAME, pkg)
+                putExtra(SpecialFreezerWidgetProvider.EXTRA_PACKAGE_NAME, entry)
             }
             views.setOnClickFillInIntent(R.id.widget_item_root, fillInIntent)
             views.setOnClickFillInIntent(R.id.widget_app_icon, fillInIntent)

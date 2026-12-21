@@ -10,14 +10,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 object ShellUtils {
-    private var persistentProcess: Process? = null
-    private var os: DataOutputStream? = null
-    private var reader: BufferedReader? = null
-    
-    private const val DONE_TOKEN = "---CMD_DONE---"
+    @Volatile private var persistentProcess: Process? = null
+    @Volatile private var os: DataOutputStream? = null
+    @Volatile private var reader: BufferedReader? = null
+
     private const val MAX_OUTPUT_LINES = 400
     private val shellExecutor = Executors.newSingleThreadExecutor()
     private val shellLock = Any()
+    private val refLock = Any()
 
     @Volatile var isRootGrantedCached: Boolean? = null
 
@@ -136,7 +136,7 @@ object ShellUtils {
     /**
      * Executes a fast background root command without blocking the main UI thread.
      */
-    var isBusy = false
+    @Volatile var isBusy = false
         private set
 
     /**
@@ -183,7 +183,7 @@ object ShellUtils {
 
             readThread.join(minOf(timeoutMs, 1000L))
 
-            val isRoot = (out.contains("uid=0") || p.exitValue() == 0)
+            val isRoot = out.contains("uid=0")
             isRootGrantedCached = isRoot
             isRoot
         } catch (e: Exception) {
@@ -214,7 +214,9 @@ object ShellUtils {
 
         // Strict fail-safe: Never block UI thread for more than 2000ms to prevent Android ANR
         val effectiveTimeout = if (isMainThread) minOf(timeoutMs, 2000L) else timeoutMs
-        
+        val doneToken = "---CMD_DONE_${java.util.UUID.randomUUID()}---"
+        val exitPrefix = "_EXIT_${java.util.UUID.randomUUID()}_:"
+
         var submittedFuture: java.util.concurrent.Future<ShellResult>? = null
         return try {
             val future = shellExecutor.submit<ShellResult> {
@@ -222,12 +224,14 @@ object ShellUtils {
                     try {
                         isBusy = true
                         ensureShell()
-                        
-                        val wrappedCommand = "($command) 2>&1; echo \"_EXIT_CODE_:\$?\"\n"
-                        
-                        os?.writeBytes(wrappedCommand)
-                        os?.writeBytes("echo $DONE_TOKEN\n")
-                        os?.flush()
+
+                        val wrappedCommand = "($command) 2>&1; echo \"$exitPrefix\$?\"\n"
+                        val outStream = os ?: throw java.io.IOException("Root shell output stream closed")
+                        val inReader = reader ?: throw java.io.IOException("Root shell reader closed")
+
+                        outStream.write(wrappedCommand.toByteArray(Charsets.UTF_8))
+                        outStream.write("echo $doneToken\n".toByteArray(Charsets.UTF_8))
+                        outStream.flush()
 
                         val output = StringBuilder()
                         var exitCode = 0
@@ -235,17 +239,14 @@ object ShellUtils {
                         var reachedDoneToken = false
 
                         while (true) {
-                            val line = reader?.readLine()
-                            if (line == null) {
-                                break
-                            }
-                            if (line == DONE_TOKEN) {
+                            val line = inReader.readLine() ?: break
+                            if (line == doneToken) {
                                 reachedDoneToken = true
                                 break
                             }
-                            
-                            if (line.startsWith("_EXIT_CODE_:")) {
-                                exitCode = line.substringAfter(":").toIntOrNull() ?: 0
+
+                            if (line.startsWith(exitPrefix)) {
+                                exitCode = line.substringAfter(exitPrefix).toIntOrNull() ?: 0
                             } else {
                                 if (lineCount < MAX_OUTPUT_LINES) {
                                     output.append(line).append("\n")
@@ -253,12 +254,10 @@ object ShellUtils {
                                 }
                             }
                         }
-                        
+
                         if (!reachedDoneToken) {
                             Log.e("ShellUtils", "Persistent shell stream reached EOF before DONE_TOKEN")
-                            synchronized(shellLock) {
-                                closePersistentShell()
-                            }
+                            closePersistentShell()
                             ShellResult(-2, "Root shell process terminated unexpectedly before command completion (EOF)")
                         } else {
                             ShellResult(exitCode, output.toString().trim())
@@ -273,20 +272,100 @@ object ShellUtils {
         } catch (e: TimeoutException) {
             Log.e("ShellUtils", "runAsRoot timed out (${effectiveTimeout}ms) on command: $command")
             submittedFuture?.cancel(true)
-            kotlin.concurrent.thread { synchronized(shellLock) { closePersistentShell() } }
-            isBusy = false
+            // Destroy outside shellLock so blocked reader.readLine() unblocks immediately (zero deadlock)
+            closePersistentShell()
             ShellResult(-1, "Command Timed Out")
         } catch (e: Exception) {
             Log.e("ShellUtils", "Error running command: $command", e)
             submittedFuture?.cancel(true)
-            kotlin.concurrent.thread { synchronized(shellLock) { closePersistentShell() } }
-            isBusy = false
+            closePersistentShell()
             ShellResult(-1, e.message ?: "Error")
         }
     }
 
     /**
-     * Fast command execution (no output). 
+     * Executes a command in an isolated root process without the 400-line persistent-shell cap
+     * and without blocking the shared single-threaded shellExecutor queue.
+     */
+    fun runAsRootUntruncated(command: String, timeoutMs: Long = 15000, maxBytes: Int = 8 * 1024 * 1024): ShellResult {
+        var proc: Process? = null
+        var inReader: BufferedReader? = null
+        var errReader: BufferedReader? = null
+        return try {
+            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
+            proc = p
+
+            val outResult = StringBuilder()
+            val errResult = StringBuilder()
+            var outTruncated = false
+
+            val stdoutThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    val r = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
+                    inReader = r
+                    val local = StringBuilder()
+                    var l: String?
+                    while (r.readLine().also { l = it } != null) {
+                        if (local.length + l!!.length + 1 <= maxBytes) {
+                            local.append(l).append("\n")
+                        } else {
+                            outTruncated = true
+                            break
+                        }
+                    }
+                    synchronized(outResult) { outResult.append(local) }
+                } catch (_: Exception) {}
+            }
+
+            val stderrThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    val er = BufferedReader(InputStreamReader(p.errorStream, Charsets.UTF_8))
+                    errReader = er
+                    val local = StringBuilder()
+                    var l: String?
+                    while (er.readLine().also { l = it } != null) {
+                        if (local.length < 64 * 1024) {
+                            local.append(l).append("\n")
+                        }
+                    }
+                    synchronized(errResult) { errResult.append(local) }
+                } catch (_: Exception) {}
+            }
+
+            val exited = waitForProcess(p, timeoutMs)
+            if (!exited) {
+                destroyProcess(p)
+                stdoutThread.interrupt()
+                stderrThread.interrupt()
+                return ShellResult(-1, "Command Timed Out")
+            }
+
+            stdoutThread.join(1500)
+            stderrThread.join(1500)
+            if (outTruncated) {
+                return ShellResult(-3, "Output Truncated")
+            }
+            val code = p.exitValue()
+            val out = synchronized(outResult) { outResult.toString() }
+            val err = synchronized(errResult) { errResult.toString() }
+            val combined = if (out.isNotBlank()) out.trim() else err.trim()
+            ShellResult(code, combined)
+        } catch (e: Exception) {
+            ShellResult(-1, e.message ?: "Error")
+        } finally {
+            try { inReader?.close() } catch (_: Exception) {}
+            try { errReader?.close() } catch (_: Exception) {}
+            try { proc?.inputStream?.close() } catch (_: Exception) {}
+            try { proc?.errorStream?.close() } catch (_: Exception) {}
+            try { proc?.outputStream?.close() } catch (_: Exception) {}
+            if (proc != null && isProcessAlive(proc)) {
+                destroyProcess(proc)
+            }
+        }
+    }
+
+    /**
+     * Fast command execution (no output).
      * Directs stdout/stderr to /dev/null to prevent 64KB Linux pipe buffer overflow.
      * Synchronized on shellLock to ensure zero interleaved pipe writes.
      */
@@ -295,13 +374,12 @@ object ShellUtils {
             synchronized(shellLock) {
                 try {
                     ensureShell()
-                    os?.writeBytes("($command) >/dev/null 2>&1\n")
-                    os?.flush()
+                    val outStream = os ?: return@execute
+                    outStream.write("($command) >/dev/null 2>&1\n".toByteArray(Charsets.UTF_8))
+                    outStream.flush()
                 } catch (e: Exception) {
                     Log.e("ShellUtils", "Error in fastCmd", e)
-                    synchronized(shellLock) {
-                        closePersistentShell()
-                    }
+                    closePersistentShell()
                 }
             }
         }
@@ -331,31 +409,39 @@ object ShellUtils {
         var proc: Process? = null
         var inReader: BufferedReader? = null
         var errReader: BufferedReader? = null
-        val stdoutBuilder = StringBuilder()
-        val stderrBuilder = StringBuilder()
+        val stdoutBuilder = StringBuffer()
+        val stderrBuilder = StringBuffer()
 
         return try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-mm", "-c", command))
             proc = p
 
-            val stdoutThread = kotlin.concurrent.thread {
+            val stdoutThread = kotlin.concurrent.thread(isDaemon = true) {
                 try {
-                    val r = BufferedReader(InputStreamReader(p.inputStream))
+                    val r = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
                     inReader = r
                     var l: String?
+                    var count = 0
                     while (r.readLine().also { l = it } != null) {
-                        stdoutBuilder.append(l).append("\n")
+                        if (count < 4000) {
+                            stdoutBuilder.append(l).append("\n")
+                            count++
+                        }
                     }
                 } catch (_: Exception) {}
             }
 
-            val stderrThread = kotlin.concurrent.thread {
+            val stderrThread = kotlin.concurrent.thread(isDaemon = true) {
                 try {
-                    val er = BufferedReader(InputStreamReader(p.errorStream))
+                    val er = BufferedReader(InputStreamReader(p.errorStream, Charsets.UTF_8))
                     errReader = er
                     var l: String?
+                    var count = 0
                     while (er.readLine().also { l = it } != null) {
-                        stderrBuilder.append(l).append("\n")
+                        if (count < 1000) {
+                            stderrBuilder.append(l).append("\n")
+                            count++
+                        }
                     }
                 } catch (_: Exception) {}
             }
@@ -401,9 +487,7 @@ object ShellUtils {
 
     private fun ensureShell() {
         if (persistentProcess == null || !isProcessAlive(persistentProcess)) {
-            synchronized(shellLock) {
-                closePersistentShell()
-            }
+            closePersistentShell()
             var proc: Process? = null
             if (suSupportsMm != false) {
                 try {
@@ -424,14 +508,16 @@ object ShellUtils {
             if (proc == null || !isProcessAlive(proc)) {
                 proc = Runtime.getRuntime().exec("su")
             }
-            persistentProcess = proc
-            os = DataOutputStream(proc.outputStream)
-            reader = BufferedReader(InputStreamReader(proc.inputStream))
-            
+            synchronized(refLock) {
+                persistentProcess = proc
+                os = DataOutputStream(proc.outputStream)
+                reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+            }
+
             // Continuous background stderr drainer to eliminate pipe buffer deadlocks
             kotlin.concurrent.thread(isDaemon = true) {
                 try {
-                    val errReader = BufferedReader(InputStreamReader(proc.errorStream))
+                    val errReader = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8))
                     while (errReader.readLine() != null) {}
                 } catch (_: Exception) {}
             }
@@ -448,22 +534,21 @@ object ShellUtils {
     }
 
     fun closePersistentShell() {
-        synchronized(shellLock) {
-            try {
-                os?.writeBytes("exit\n")
-                os?.flush()
-            } catch (_: Exception) {}
-            
-            try { os?.close() } catch (_: Exception) {}
-            try { reader?.close() } catch (_: Exception) {}
-            try {
-                destroyProcess(persistentProcess)
-            } catch (_: Exception) {}
-            
+        val oldOs: DataOutputStream?
+        val oldReader: BufferedReader?
+        val oldProc: Process?
+        // Only swap references under refLock; never acquire shellLock here so timeout cleanup never deadlocks.
+        synchronized(refLock) {
+            oldOs = os
+            oldReader = reader
+            oldProc = persistentProcess
             os = null
             reader = null
             persistentProcess = null
         }
+        try { oldOs?.close() } catch (_: Exception) {}
+        try { oldReader?.close() } catch (_: Exception) {}
+        try { destroyProcess(oldProc) } catch (_: Exception) {}
     }
 
     fun runCommandsAsRoot(commands: List<String>): ShellResult {
