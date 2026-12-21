@@ -11,7 +11,7 @@ android {
     defaultConfig {
         applicationId = "com.example.phonecontrol"
         minSdk = 32
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "1.0"
 
@@ -35,11 +35,13 @@ android {
                     ?: localProperties.getProperty(name)
             }
 
-            val storePass = getProp("RELEASE_KEYSTORE_PASSWORD", "KEYSTORE_PASSWORD") ?: "PhoneControlSecuredRotated2026Key!"
-            val keyPass = getProp("RELEASE_KEY_PASSWORD", "KEY_PASSWORD") ?: "PhoneControlSecuredRotated2026Key!"
-            val alias = getProp("RELEASE_KEY_ALIAS", "KEY_ALIAS") ?: "phonecontrol"
+            val storePass = getProp("RELEASE_KEYSTORE_PASSWORD", "KEYSTORE_PASSWORD")
+            val keyPass = getProp("RELEASE_KEY_PASSWORD", "KEY_PASSWORD")
+            val alias = getProp("RELEASE_KEY_ALIAS", "KEY_ALIAS")
 
-            if (keystoreFile.exists() && keystoreFile.length() > 0L) {
+            if (keystoreFile.exists() && keystoreFile.length() > 0L &&
+                !storePass.isNullOrBlank() && !keyPass.isNullOrBlank() && !alias.isNullOrBlank()
+            ) {
                 storeFile = keystoreFile
                 storePassword = storePass
                 keyAlias = alias
@@ -58,10 +60,7 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
-            val releaseKeystore = rootProject.file("keystore/phonecontrol-release.jks")
-            if (releaseKeystore.exists() && releaseKeystore.length() > 0L) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            // Keep debug builds signed with the standard debug keystore (do not reuse release credentials)
         }
     }
 

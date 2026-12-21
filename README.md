@@ -1,6 +1,6 @@
 # 📱 Phone Control — Advanced Android Root Optimization Suite
 
-[![Android](https://img.shields.io/badge/Android-12%20--%2016-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
+[![Android](https://img.shields.io/badge/Android-12L%20--%2017-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
 [![Target Device](https://img.shields.io/badge/Target%20Device-Nothing%20Phone%20(2a)-black?style=for-the-badge&logo=nothing&logoColor=white)](https://nothing.tech)
 [![Chipset](https://img.shields.io/badge/Chipset-MediaTek%20Dimensity%207200%20Pro-orange?style=for-the-badge)](https://mediatek.com)
 [![Root](https://img.shields.io/badge/Root-Magisk%20%7C%20KernelSU%20%7C%20APatch-red?style=for-the-badge&logo=superuser&logoColor=white)](https://github.com/topjohnwu/Magisk)
@@ -68,7 +68,7 @@
 ```
 
 - **Zero-Polling Event Engine (`AutoTweakService`):** Eliminates CPU drain by relying strictly on Android OS broadcast triggers (`ACTION_SCREEN_OFF`, `ACTION_SCREEN_ON`, `CONNECTIVITY_ACTION`, `BATTERY_CHANGED`) rather than infinite background sleep loops.
-- **Root Abstraction Interface (`ShellUtils`):** High-speed concurrent and synchronous root command execution supporting Magisk, KernelSU, and APatch root providers.
+- **Root Abstraction Interface (`ShellUtils`):** Deadlock-free persistent root shell with UTF-8 writes, randomized completion tokens, and isolated untruncated execution supporting Magisk, KernelSU, and APatch root providers.
 - **Fail-Safe Persistence:** Preferences are stored in structured XML tables and validated at boot time (`BootReceiver`) to ensure settings persist smoothly across device restarts.
 
 ---
@@ -242,7 +242,7 @@ Maintains clean, uncluttered application lifecycles:
     * Color-coded status badges: 🟢 `App Upgrade`, 🔵 `Re-install / Same Version`, 🔴 `Version Downgrade`, and ✨ `Fresh App Installation`.
   * **Full 3-SDK Compatibility Span:**
     * **MIN SDK:** Displays minimum required Android version (e.g. `API 32 (Android 12L)`).
-    * **TARGET SDK:** Displays targeted platform level (e.g. `API 36 (Android 16)`).
+    * **TARGET SDK:** Displays targeted platform level (e.g. `API 37 (Android 17)`).
     * **MAX SDK:** Extracted directly from binary `AndroidManifest.xml` (`<uses-sdk android:maxSdkVersion="...">`). If no upper limit is specified by the developer, it prominently highlights **`No Limit (All Versions)`** in vibrant green (`#00E676`).
   * **File Specs:** Real-time package size calculation and **Single APK** vs **Split Bundle** classification.
   * **Clean DEX Tracker & Privacy Audit:**
@@ -325,7 +325,7 @@ cmd netpolicy add app-idle-whitelist $uid
 
 ## 🤖 System Operating Modes & 4-Stage Progressive Governor
 
-Phone Control replaces traditional static governors with a **4-Stage Progressive Dynamic EAS Ladder** engineered specifically for the MediaTek Dimensity 7200 Pro (6 Little Cortex-A510 + 2 Big Cortex-A715 cores):
+Phone Control replaces traditional static governors with a **4-Stage Progressive Dynamic EAS Ladder** engineered specifically for the MediaTek Dimensity 7200 Pro (6 Little Cortex-A510 + 2 Big Cortex-A715 cores). On **Android 17 (Linux 6.18 EEVDF)**, `top-app` and `foreground` cpusets are isolated to `0-5` whenever Big cores (`6-7`) are locked at `400 MHz powersave` (Eco, Streaming, Balanced, and Video Call modes), preventing UI render threads from stalling on parked cores:
 
 ```
                                  ┌────────────────────────────────────────────────┐
@@ -382,7 +382,7 @@ For safety and clean UI presentation, the **Stage Override Test Lab** is hidden 
 
 ## 🎛️ Notification Shade Quick Settings (QS) Tile
 
-Phone Control integrates natively into Nothing OS & Android 16's Control Center / Notification Shade with a dedicated **Mode Control QS Tile** (`ModeControlTileService`):
+Phone Control integrates natively into Nothing OS & Android 17's Control Center / Notification Shade with a dedicated **Mode Control QS Tile** (`ModeControlTileService`):
 * **1-Tap Instant Mode Cycling:** Tap the tile anytime from any app, full-screen video, or game without opening Phone Control to cycle between:
   $$\text{AI Auto} \longrightarrow \text{Balanced} \longrightarrow \text{Power Saver} \longrightarrow \text{Performance} \longrightarrow \text{AI Auto}$$
 * **Live Dynamic State & Subtitle:**
@@ -436,9 +436,9 @@ WhatsApp, Telegram, Zoom, Google Meet, and Instagram video calls are intelligent
   * **Result:** Ice-cold thermal performance (<34°C even during 1+ hour video calls) with near-zero battery drain.
 * **Auto-Restore on Call End:**
   * The moment the video call terminates and the camera sensor is released (`onCameraAvailable` + audio mode reset), the engine immediately re-applies the user's base configured frequency (e.g. 650MHz Base Floor).
-* **👻 100% Invisible Background Architecture (Android 14 / 15 / 16):**
+* **👻 100% Invisible Background Architecture (Android 14 – 17):**
   * Operates without any persistent foreground notification banner or notification drawer clutter.
-  * Completely omitted from Android 14/15/16's default **"Active Apps"** / **"Apps running in background"** Quick Settings drawer.
+  * Completely omitted from Android 14–17's default **"Active Apps"** / **"Apps running in background"** Quick Settings drawer.
   * Maintained permanently alive through root-level Doze exemptions (`dumpsys deviceidle whitelist` + `appops RUN_IN_BACKGROUND allow`).
 
 ---
@@ -448,7 +448,7 @@ WhatsApp, Telegram, Zoom, Google Meet, and Instagram video calls are intelligent
 Phone Control features a high-precision, studio-grade audio mastering suite built directly into the operating system's audio pipeline:
 * **Zero-Flashing Android Architecture:**
   * Runs 100% on Android's native **`DynamicsProcessing`** framework and `AudioEffect` engine.
-  * Completely eliminates the need for unstable Magisk modules or risky `/vendor` HAL patches on Android 14, 15, and 16.
+  * Completely eliminates the need for unstable Magisk modules or risky `/vendor` HAL patches on Android 14 – 17.
 * **Poweramp JSON Preset Compatibility:**
   * Direct 1-tap parser for exported Poweramp Equalizer JSON profiles (both Graphic and Parametric formats).
   * **Pre-Bundled Audiophile Profiles:**
@@ -539,11 +539,11 @@ Phone Control incorporates a **Hierarchical Master Tweak Architecture**:
 ## 💻 Technical Stack
 
 - **Language:** Kotlin 100%
-- **Target SDK:** Android 14 / 15 (API 34/35)
-- **Minimum SDK:** Android 12 (API 31)
+- **Target SDK:** Android 17 (API 37)
+- **Minimum SDK:** Android 12L (API 32)
 - **Root Provider:** Native Root Shell Execution (`su` / `su -mm`)
 - **UI Components:** Android Material 3 Design Components, ViewBinding, NestedScrollView
-- **Build System:** Gradle Kotlin DSL / Groovy
+- **Build System:** Gradle Kotlin DSL (R8 Minification & Resource Shrinking enabled for Release)
 
 ---
 
@@ -552,7 +552,7 @@ Phone Control incorporates a **Hierarchical Master Tweak Architecture**:
 ### Prerequisites
 1. **Primary Target Device:** **Nothing Phone (2a)** (Model: `AIN142` / `A142`)
 2. **Chipset Architecture:** **MediaTek Dimensity 7200 Pro (MT6886)** (Required for 100% full hardware & kernel feature compatibility).
-3. **Android Version:** **Android 12, 13, 14, 15, or 16** (Nothing OS 2.x / 3.x).
+3. **Android Version:** **Android 12L, 13, 14, 15, 16, or 17** (Nothing OS 2.x – 5.0).
 4. **Root Access:** Superuser permissions granted via **Magisk (v24.0+)**, **KernelSU (v0.6.0+)**, or **APatch**.
 5. **Storage Permissions:** Required for backup/restore operations in App & Data Vault.
 

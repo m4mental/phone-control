@@ -96,8 +96,8 @@ class WirelessAdbTileService : TileService() {
                 val isNetActive = WirelessAdbManager.isLocalNetworkActive(this)
 
                 if (isAutoSleep && !isNetActive) {
-                    WirelessAdbManager.suspendPort(this)
                     getSharedPreferences("prefs", MODE_PRIVATE).edit().putBoolean("wireless_adb_enabled", true).apply()
+                    WirelessAdbManager.suspendPort(this)
                     Handler(Looper.getMainLooper()).post {
                         Toast.makeText(applicationContext, "🌙 Wireless ADB: Standby (Active on Wi-Fi, Hotspot, USB Tethering)", Toast.LENGTH_LONG).show()
                         refreshTileState()

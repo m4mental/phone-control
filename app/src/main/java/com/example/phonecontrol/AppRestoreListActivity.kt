@@ -69,8 +69,8 @@ class AppRestoreListActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, p1: Int, p2: Int, p3: Int) {}
         })
 
-        cbSelectAll.setOnCheckedChangeListener { _, isChecked ->
-            if (isChecked) {
+        cbSelectAll.setOnClickListener {
+            if (cbSelectAll.isChecked) {
                 for (group in groupedApps) selectedPackages.add(group.packageName)
             } else {
                 selectedPackages.clear()
@@ -101,20 +101,24 @@ class AppRestoreListActivity : AppCompatActivity() {
 
     private fun refreshList(query: String = "") {
         currentLoadTask?.interrupt()
-        groupedApps.clear()
 
         val masterPath = BackupManager.getAutoVaultPath()
         currentLoadTask = thread {
             try {
-                val result = ShellUtils.runAsRoot("ls $masterPath")
+                val qMasterPath = ShellUtils.shellQuote(masterPath)
+                val result = ShellUtils.runAsRootUntruncated("ls -1 $qMasterPath", 15000)
                 val snapshotsMap = mutableMapOf<String, MutableList<VaultSnapshot>>()
 
                 if (result.exitCode == 0 && result.output.isNotBlank()) {
-                    val folders = result.output.split("\n").filter { it.isNotBlank() }
+                    val folders = result.output.split("\n").map { it.trim() }.filter { it.isNotBlank() }
                     for (folder in folders) {
                         if (Thread.interrupted()) return@thread
                         val fullPath = "$masterPath/$folder"
-                        val infoStr = ShellUtils.runAsRoot("cat $fullPath/info.json").output
+                        if (!ShellUtils.isPathContained(fullPath, masterPath)) continue
+                        val qInfoPath = ShellUtils.shellQuote("$fullPath/info.json")
+                        val infoRes = ShellUtils.runAsRoot("cat $qInfoPath", 10000)
+                        if (!infoRes.isSuccess) continue
+                        val infoStr = infoRes.output
                         try {
                             val json = JSONObject(infoStr)
                             val pkg = json.getString("package_name")
@@ -151,8 +155,14 @@ class AppRestoreListActivity : AppCompatActivity() {
                 if (Thread.interrupted()) return@thread
 
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    groupedApps.clear()
                     groupedApps.addAll(groups)
-                    updateAdapter()
+                    if (listView.adapter == null) {
+                        updateAdapter()
+                    } else {
+                        (listView.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                    }
                     updateSelectionUi()
                 }
             } catch (e: Exception) {}
@@ -260,10 +270,17 @@ class AppRestoreListActivity : AppCompatActivity() {
                     .setTitle("Delete Snapshot?")
                     .setMessage("Permanently remove backup snapshot from ${snapshot.date}?")
                     .setPositiveButton("DELETE") { _, _ ->
+                        val masterPath = BackupManager.getAutoVaultPath()
+                        val snapshotPath = snapshot.path
+                        if (!ShellUtils.isPathContained(snapshotPath, masterPath) || snapshotPath == masterPath) {
+                            Toast.makeText(this, "Invalid snapshot path", Toast.LENGTH_SHORT).show()
+                            return@setPositiveButton
+                        }
                         thread {
-                            ShellUtils.runAsRoot("rm -rf '${snapshot.path}'")
+                            val delRes = ShellUtils.runAsRoot("rm -rf " + ShellUtils.shellQuote(snapshotPath), 30000)
                             runOnUiThread {
-                                Toast.makeText(this, "Snapshot deleted", Toast.LENGTH_SHORT).show()
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                Toast.makeText(this, if (delRes.isSuccess) "Snapshot deleted" else "Failed to delete snapshot", Toast.LENGTH_SHORT).show()
                                 dialog.dismiss()
                                 refreshList(etSearch.text.toString().lowercase())
                             }
@@ -346,21 +363,24 @@ class AppRestoreListActivity : AppCompatActivity() {
     }
 
     private fun confirmBatchDelete() {
-        val count = selectedPackages.size
+        val selectedSnapshot = selectedPackages.toList()
+        val pathsToDelete = selectedSnapshot.flatMap { pkg ->
+            groupedApps.firstOrNull { it.packageName == pkg }?.snapshots?.map { it.path }.orEmpty()
+        }.toList()
+        val count = selectedSnapshot.size
+        val masterPath = BackupManager.getAutoVaultPath()
         AlertDialog.Builder(this)
             .setTitle("Delete Backups for $count Apps?")
             .setMessage("All backup snapshots for the selected $count apps will be permanently removed. This cannot be undone. Proceed?")
             .setPositiveButton("DELETE ALL") { _, _ ->
                 thread {
-                    for (pkg in selectedPackages) {
-                        val group = groupedApps.firstOrNull { it.packageName == pkg }
-                        if (group != null) {
-                            for (snap in group.snapshots) {
-                                ShellUtils.runAsRoot("rm -rf '${snap.path}'")
-                            }
+                    for (path in pathsToDelete) {
+                        if (ShellUtils.isPathContained(path, masterPath) && path != masterPath) {
+                            ShellUtils.runAsRoot("rm -rf " + ShellUtils.shellQuote(path), 30000)
                         }
                     }
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, "Selected backups deleted", Toast.LENGTH_SHORT).show()
                         selectedPackages.clear()
                         refreshList(etSearch.text.toString().lowercase())

@@ -14,6 +14,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class AppBackupListActivity : AppCompatActivity() {
@@ -26,6 +27,7 @@ class AppBackupListActivity : AppCompatActivity() {
 
     private val appList = mutableListOf<ApplicationInfo>()
     private val selectedPackages = mutableSetOf<String>()
+    private val iconExecutor = Executors.newFixedThreadPool(2)
     private var currentLoadTask: Thread? = null
     private lateinit var pm: PackageManager
 
@@ -48,8 +50,8 @@ class AppBackupListActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, p1: Int, p2: Int, p3: Int) {}
         })
 
-        cbSelectAll.setOnCheckedChangeListener { _, isChecked ->
-            if (isChecked) {
+        cbSelectAll.setOnClickListener {
+            if (cbSelectAll.isChecked) {
                 for (app in appList) selectedPackages.add(app.packageName)
             } else {
                 selectedPackages.clear()
@@ -67,26 +69,39 @@ class AppBackupListActivity : AppCompatActivity() {
         refreshList()
     }
 
+    override fun onDestroy() {
+        currentLoadTask?.interrupt()
+        iconExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
     private fun refreshList(query: String = "") {
         currentLoadTask?.interrupt()
-        appList.clear()
 
         currentLoadTask = thread {
             try {
                 val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
                     .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || pm.getLaunchIntentForPackage(it.packageName) != null }
-                    .sortedBy { pm.getApplicationLabel(it).toString().lowercase() }
+                    .map { it to pm.getApplicationLabel(it).toString() }
+                    .sortedBy { it.second.lowercase() }
 
-                val filtered = apps.filter {
-                    val label = pm.getApplicationLabel(it).toString().lowercase()
-                    query.isEmpty() || label.contains(query) || it.packageName.lowercase().contains(query)
-                }
+                val filtered = apps.filter { (info, label) ->
+                    val lowerLabel = label.lowercase()
+                    AppCacheManager.labelCache[info.packageName] = label
+                    query.isEmpty() || lowerLabel.contains(query) || info.packageName.lowercase().contains(query)
+                }.map { it.first }
 
                 if (Thread.interrupted()) return@thread
 
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    appList.clear()
                     appList.addAll(filtered)
-                    updateAdapter()
+                    if (listView.adapter == null) {
+                        updateAdapter()
+                    } else {
+                        (listView.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                    }
                     updateSelectionUi()
                 }
             } catch (e: Exception) {}
@@ -103,9 +118,30 @@ class AppBackupListActivity : AppCompatActivity() {
                 val tvPkg = v.findViewById<TextView>(R.id.tvPackageName)
                 val ivIcon = v.findViewById<ImageView>(R.id.ivAppIcon)
 
-                tvName.text = pm.getApplicationLabel(item)
+                tvName.text = AppCacheManager.labelCache[item.packageName] ?: item.packageName
                 tvPkg.text = item.packageName
-                ivIcon.setImageDrawable(pm.getApplicationIcon(item))
+
+                val pkg = item.packageName
+                ivIcon.tag = pkg
+                val cachedIcon = AppCacheManager.iconCache.get(pkg)
+                if (cachedIcon != null) {
+                    ivIcon.setImageDrawable(cachedIcon)
+                } else {
+                    ivIcon.setImageResource(android.R.drawable.sym_def_app_icon)
+                    if (!iconExecutor.isShutdown) {
+                        iconExecutor.execute {
+                            try {
+                                val icon = pm.getApplicationIcon(item)
+                                AppCacheManager.iconCache.put(pkg, icon)
+                                ivIcon.post {
+                                    if (!isFinishing && !isDestroyed && ivIcon.tag == pkg) {
+                                        ivIcon.setImageDrawable(icon)
+                                    }
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
 
                 cb.visibility = View.VISIBLE
                 cb.isChecked = selectedPackages.contains(item.packageName)

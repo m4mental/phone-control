@@ -26,22 +26,24 @@ object BatteryManager {
     )
 
     fun getBatteryStats(): BatteryInfo {
-        val cmd = "for f in voltage_now temp current_now cycle_count health charge_full charge_full_design; do if [ -f \"${BATT_PATH}\$f\" ]; then cat \"${BATT_PATH}\$f\" 2>/dev/null; else echo \"\"; fi; done"
+        val cmd = "for f in voltage_now temp current_now cycle_count health charge_full charge_full_design; do if [ -f \"${BATT_PATH}\$f\" ]; then printf '%s=%s\\n' \"\$f\" \"\$(cat \"${BATT_PATH}\$f\" 2>/dev/null | tr -d '\\r\\n')\"; fi; done"
         val result = ShellUtils.runAsRoot(cmd, 2500)
         
-        if (result.output.isBlank() || result.output.contains("Timed Out") || result.output == "Shell Busy") {
+        if (!result.isSuccess || result.output.isBlank() || result.output.contains("Timed Out") || result.output == "Shell Busy") {
             return cachedBatteryInfo
         }
 
-        val lines = result.output.split("\n")
+        val values = result.output.lineSequence()
+            .filter { it.contains('=') }
+            .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
 
-        val voltRaw = lines.getOrNull(0)?.trim() ?: ""
-        val tempRaw = lines.getOrNull(1)?.trim() ?: ""
-        val currRaw = lines.getOrNull(2)?.trim() ?: ""
-        val cycles = lines.getOrNull(3)?.trim() ?: ""
-        val health = lines.getOrNull(4)?.trim() ?: "Good"
-        var full = lines.getOrNull(5)?.trim()?.toDoubleOrNull() ?: 5000000.0
-        var design = lines.getOrNull(6)?.trim()?.toDoubleOrNull() ?: 5000000.0
+        val voltRaw = values["voltage_now"] ?: ""
+        val tempRaw = values["temp"] ?: ""
+        val currRaw = values["current_now"] ?: ""
+        val cycles = values["cycle_count"] ?: ""
+        val health = values["health"] ?: "Good"
+        var full = values["charge_full"]?.toDoubleOrNull() ?: 5000000.0
+        var design = values["charge_full_design"]?.toDoubleOrNull() ?: 5000000.0
         if (design in 1.0..999999.0) design *= 10.0
         if (full in 1.0..999999.0) full *= 10.0
         
@@ -77,7 +79,7 @@ object BatteryManager {
             "echo $value > ${BATT_PATH}battery_charging_enabled 2>/dev/null",
             "echo $inputSuspendVal > ${BATT_PATH}input_suspend 2>/dev/null",
             if (enabled) {
-                "echo 3000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null; echo 3000 > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null; echo 3000000 > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null; echo 3000000 > /sys/class/power_supply/mtk-master-charger/constant_charge_current_max 2>/dev/null; echo 3000 > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null"
+                "echo 3000000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null; echo 3000 > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null; echo 3000000 > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null; echo 3000000 > /sys/class/power_supply/mtk-master-charger/constant_charge_current_max 2>/dev/null; echo 3000 > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null"
             } else {
                 "echo 0 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null; echo 0 > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null; echo 0 > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null; echo 0 > /sys/class/power_supply/mtk-master-charger/constant_charge_current_max 2>/dev/null; echo 0 > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null"
             }
@@ -88,14 +90,8 @@ object BatteryManager {
     fun setChargingLimit(context: Context, percent: Int) {
         val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
         prefs.edit().putInt("battery_limit_percent", percent).apply()
-        // Hardware control limit if supported
-        val paths = listOf(
-            "/sys/class/power_supply/battery/charge_control_limit_max",
-            "/sys/class/power_supply/battery/charge_control_limit"
-        )
-        for (path in paths) {
-            ShellUtils.fastCmd("echo $percent > $path 2>/dev/null")
-        }
+        // Charging % cut-off is enforced via AutoTweakService's battery hysteresis loop;
+        // do NOT write a percentage into charge_control_limit(_max), which expects a thermal/current level.
     }
 
     fun setBypassEnabled(enabled: Boolean) {
@@ -113,7 +109,7 @@ object BatteryManager {
             """
             echo 0 > ${BATT_PATH}disable 2>/dev/null
             echo 3000 > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null
-            echo 3000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null
+            echo 3000000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null
             echo 3000000 > /sys/class/power_supply/mtk-master-charger/constant_charge_current_max 2>/dev/null
             echo 3000000 > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null
             echo 3000 > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null
@@ -155,7 +151,7 @@ object BatteryManager {
         val fastVal = if (enabled) "1" else "0"
         
         val cmds = listOf(
-            "echo $currentLimit > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
+            "echo $currentLimitUa > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
             "echo $currentLimitUa > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null",
             "echo $currentLimitUa > /sys/devices/platform/charger/input_current 2>/dev/null",
             "echo $termCurrent > /sys/class/power_supply/primary_chg/charge_term_current 2>/dev/null",
@@ -209,14 +205,13 @@ object BatteryManager {
     fun setChargeCurrent(mA: Int) {
         val uA = mA * 1000
         val cmds = listOf(
-            "echo $mA > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
+            "echo $uA > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
             "echo $mA > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null",
             "echo $mA > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null",
             "echo $uA > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null",
             "echo $uA > /sys/class/power_supply/mtk-master-charger/constant_charge_current_max 2>/dev/null",
             "echo $uA > /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null",
             "echo $uA > /sys/class/power_supply/battery/input_current_limit 2>/dev/null",
-            "echo $uA > /sys/class/power_supply/battery/charge_control_limit 2>/dev/null",
             "echo $uA > /sys/class/power_supply/main/constant_charge_current_max 2>/dev/null"
         )
         ShellUtils.fastCmd(cmds.joinToString("; "))
@@ -224,7 +219,7 @@ object BatteryManager {
 
     fun restoreChargeCurrent() {
         val cmds = listOf(
-            "echo 3000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
+            "echo 3000000 > /sys/class/power_supply/primary_chg/input_current_limit 2>/dev/null",
             "echo 3000 > /sys/class/power_supply/primary_chg/constant_charge_current 2>/dev/null",
             "echo 3000 > /sys/devices/platform/charger/sc_ibat_limit 2>/dev/null",
             "echo 3000000 > /sys/class/power_supply/mtk-master-charger/input_current_limit 2>/dev/null",

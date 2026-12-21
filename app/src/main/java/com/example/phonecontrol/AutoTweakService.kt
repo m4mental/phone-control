@@ -21,6 +21,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.BatteryManager as AndroidBatteryManager
+import android.telephony.TelephonyManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -56,7 +57,6 @@ class AutoTweakService : Service() {
     @Volatile private var isFloatingWindowActive = false
     @Volatile private var isScreenOn = true
     @Volatile private var isWakeupBoosting = false
-    @Volatile private var isCameraInUse = false
     @Volatile private var isVideoCallActive = false
     @Volatile private var lastAiMode = ""
     @Volatile private var isAudioCurrentlyActive = false
@@ -71,7 +71,11 @@ class AutoTweakService : Service() {
     private lateinit var appOpsManager: AppOpsManager
     private var cameraManager: CameraManager? = null
     private val activeCameras = Collections.synchronizedSet(mutableSetOf<String>())
+    private val activeCameraOps = Collections.synchronizedSet(mutableSetOf<String>())
+    private val prioritizedProcessPackages = Collections.synchronizedSet(mutableSetOf<String>())
+    private val prioritizedNetworkPackages = Collections.synchronizedSet(mutableSetOf<String>())
     private var audioManager: AudioManager? = null
+    private var audioModeChangedListener: Any? = null
     private var equalizerFreezeHandler: Handler? = null
     private var equalizerFreezeRunnable: Runnable? = null
     private var recentsFreezeRunnable: Runnable? = null
@@ -87,33 +91,60 @@ class AutoTweakService : Service() {
     private var dnsObserver: android.database.ContentObserver? = null
     private var lastServiceCpuIdle = 0L
 
+    private fun executeIfAlive(executor: java.util.concurrent.ExecutorService, block: () -> Unit) {
+        if (isServiceDestroyed || executor.isShutdown) return
+        try {
+            executor.execute {
+                if (!isServiceDestroyed) block()
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private fun restoreConfiguredChargeCurrent(prefs: android.content.SharedPreferences) {
+        if (isChargingCutOffActive || prefs.getBoolean("battery_bypass_charging", false)) return
+        if (prefs.getBoolean("batt_charge_speed_enabled", false)) {
+            val chargeMode = prefs.getString("batt_charge_speed_mode", "rbChargeDefault") ?: "rbChargeDefault"
+            val mA = when (chargeMode) {
+                "rbChargeSlow" -> 500
+                "rbChargeBalanced" -> 1500
+                else -> 3000
+            }
+            BatteryManager.setChargeCurrent(mA)
+        } else {
+            BatteryManager.restoreChargeCurrent()
+        }
+    }
+
     private val cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraUnavailable(cameraId: String) {
             super.onCameraUnavailable(cameraId)
             activeCameras.add(cameraId)
-            isCameraInUse = true
             Log.d("AutoTweak", "📷 Camera unavailable (in use): $cameraId. Total active: ${activeCameras.size}")
-            tweakExecutor.execute { handleVideoCallStateChanged() }
+            executeIfAlive(tweakExecutor) { handleVideoCallStateChanged() }
         }
 
         override fun onCameraAvailable(cameraId: String) {
             super.onCameraAvailable(cameraId)
             activeCameras.remove(cameraId)
-            isCameraInUse = activeCameras.isNotEmpty()
             Log.d("AutoTweak", "📷 Camera available (closed): $cameraId. Remaining: ${activeCameras.size}")
-            tweakExecutor.execute { handleVideoCallStateChanged() }
+            executeIfAlive(tweakExecutor) { handleVideoCallStateChanged() }
             // Post-call audio cleanup delay guard (WhatsApp/Telegram audio releases ~200-500ms after camera)
             equalizerFreezeHandler?.postDelayed({
-                tweakExecutor.execute { handleVideoCallStateChanged() }
+                executeIfAlive(tweakExecutor) { handleVideoCallStateChanged() }
             }, 500)
             equalizerFreezeHandler?.postDelayed({
-                tweakExecutor.execute { handleVideoCallStateChanged() }
+                executeIfAlive(tweakExecutor) { handleVideoCallStateChanged() }
             }, 1200)
         }
     }
 
     private fun handleVideoCallStateChanged() {
-        val hasCamera = activeCameras.isNotEmpty() || isCameraInUse
+        val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        if (ThermalManager.isCooldownActive || TweakManager.isPostBootTurboActive ||
+            TweakManager.manualStageOverride != 0 || prefs.getInt("manual_stage_override", 0) != 0) {
+            return
+        }
+        val hasCamera = activeCameras.isNotEmpty() || activeCameraOps.isNotEmpty()
         val audioMode = audioManager?.mode ?: AudioManager.MODE_NORMAL
         val isCallAudio = audioMode == AudioManager.MODE_IN_COMMUNICATION || audioMode == AudioManager.MODE_IN_CALL
         val isVideoCallNow = hasCamera || isCallAudio
@@ -141,7 +172,7 @@ class AutoTweakService : Service() {
         object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
                 super.onPlaybackConfigChanged(configs)
-                tweakExecutor.execute {
+                executeIfAlive(tweakExecutor) {
                     handleAudioPlaybackStateChanged(configs)
                 }
             }
@@ -152,7 +183,7 @@ class AutoTweakService : Service() {
     private val audioRouteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action ?: return
-            tweakExecutor.execute {
+            executeIfAlive(tweakExecutor) {
                 // Allow audio routing to settle before polling active output
                 try { Thread.sleep(150) } catch (e: Exception) {}
                 val outputType = StudioDspManager.getCurrentAudioOutputType(context)
@@ -170,9 +201,10 @@ class AutoTweakService : Service() {
 
     private val opActiveListener = AppOpsManager.OnOpActiveChangedListener { op, uid, pkg, active ->
         if (op == AppOpsManager.OPSTR_CAMERA || op == "android:phone_call_camera") {
-            Log.d("AutoTweak", "Camera Op Active Changed -> pkg: $pkg, active: $active")
-            isCameraInUse = active
-            tweakExecutor.execute {
+            val opKey = "$pkg:$op"
+            if (active) activeCameraOps.add(opKey) else activeCameraOps.remove(opKey)
+            Log.d("AutoTweak", "Camera Op Active Changed -> key: $opKey, active: $active, total ops: ${activeCameraOps.size}")
+            executeIfAlive(tweakExecutor) {
                 handleVideoCallStateChanged()
             }
         }
@@ -207,26 +239,29 @@ class AutoTweakService : Service() {
     }
 
     private fun handleSmartNetworkSwitch(isWifiNow: Boolean, isValidated: Boolean = true) {
-        tweakExecutor.execute {
+        executeIfAlive(tweakExecutor) {
             val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
-            if (!prefs.getBoolean("smart_switch_enabled", false)) return@execute
+            if (!prefs.getBoolean("smart_switch_enabled", false)) return@executeIfAlive
 
             if (isWifiNow && isValidated) {
-                if (isWifiCurrentlyConnected == true) return@execute
+                if (isWifiCurrentlyConnected == true) return@executeIfAlive
                 isWifiCurrentlyConnected = true
                 Log.d("AutoTweak", "📶 WiFi Connected & Validated -> Auto-disabling Mobile Data")
                 val dataState = ShellUtils.runAsRoot("settings get global mobile_data").output.trim()
-                if (dataState == "1" || prefs.getBoolean("data_was_on_before_wifi", false)) {
+                if (dataState == "1") {
                     prefs.edit().putBoolean("data_was_on_before_wifi", true).apply()
+                    ShellUtils.fastCmd("settings put global mobile_data 0; svc data disable")
                 }
-                ShellUtils.fastCmd("settings put global mobile_data 0; svc data disable")
-            } else if (!isWifiNow || !isValidated) {
-                if (isWifiCurrentlyConnected == false) return@execute
+            } else {
+                if (isWifiCurrentlyConnected == false) return@executeIfAlive
                 isWifiCurrentlyConnected = false
-                Log.d("AutoTweak", "📶 WiFi Lost/Unvalidated -> Restoring Mobile Data")
-                // Full-proof enable for Android 14 / Nothing OS (both settings and telephony/svc)
-                ShellUtils.fastCmd("settings put global mobile_data 1; svc data enable")
-                prefs.edit().putBoolean("data_was_on_before_wifi", false).apply()
+                if (prefs.getBoolean("data_was_on_before_wifi", false)) {
+                    Log.d("AutoTweak", "📶 WiFi Lost/Unvalidated -> Restoring Mobile Data")
+                    ShellUtils.fastCmd("settings put global mobile_data 1; svc data enable")
+                    prefs.edit().putBoolean("data_was_on_before_wifi", false).apply()
+                } else {
+                    Log.d("AutoTweak", "📶 WiFi Lost/Unvalidated -> Leaving Mobile Data OFF (was OFF before WiFi)")
+                }
             }
         }
     }
@@ -238,14 +273,13 @@ class AutoTweakService : Service() {
 
     private fun handleWirelessAdbSmartPort() {
         if (isServiceDestroyed) return
-        tweakExecutor.execute {
-            if (isServiceDestroyed) return@execute
+        executeIfAlive(tweakExecutor) {
             val isEnabled = WirelessAdbManager.isEnabled(this@AutoTweakService)
             val isAutoSleep = WirelessAdbManager.isAutoSleepEnabled(this@AutoTweakService)
             if (!isEnabled || !isAutoSleep) {
                 adbAutoSleepRunnable?.let { adbAutoSleepHandler.removeCallbacks(it) }
                 adbAutoSleepRunnable = null
-                return@execute
+                return@executeIfAlive
             }
 
             val port = WirelessAdbManager.getPort(this@AutoTweakService)
@@ -285,8 +319,7 @@ class AutoTweakService : Service() {
                 if (!isServiceDestroyed && adbAutoSleepRunnable == null && (WirelessAdbManager.isPortOpen(this@AutoTweakService) || !WirelessAdbManager.isSuspended(this@AutoTweakService))) {
                     val runnable = Runnable {
                         if (isServiceDestroyed) return@Runnable
-                        tweakExecutor.execute {
-                            if (isServiceDestroyed) return@execute
+                        executeIfAlive(tweakExecutor) {
                             if (WirelessAdbManager.isEnabled(this@AutoTweakService) &&
                                 WirelessAdbManager.isAutoSleepEnabled(this@AutoTweakService) &&
                                 !WirelessAdbManager.isLocalNetworkActive(this@AutoTweakService)) {
@@ -371,7 +404,7 @@ class AutoTweakService : Service() {
             if (action == Intent.ACTION_PACKAGE_FULLY_REMOVED || action == Intent.ACTION_PACKAGE_REMOVED) {
                 val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
                 if (!replacing && context != null) {
-                    freezerExecutor.execute {
+                    executeIfAlive(freezerExecutor) {
                         FreezerManager.pruneUninstalledPackages(context)
                         FreezerWidgetProvider.updateAllWidgets(context)
                         SpecialFreezerWidgetProvider.updateAllWidgets(context)
@@ -384,12 +417,68 @@ class AutoTweakService : Service() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val pendingAction = intent.action ?: return
-            tweakExecutor.execute {
+            executeIfAlive(tweakExecutor) {
                 val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
 
                 when (pendingAction) {
                     Intent.ACTION_SCREEN_OFF -> onScreenOff(prefs)
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> onScreenOn(prefs)
+                }
+            }
+        }
+    }
+
+    private val telephonyCallReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
+            if (state == TelephonyManager.EXTRA_STATE_RINGING) {
+                Log.d("AutoTweak", "📞 Incoming Call Detected (RINGING) -> Instant Call Boost & Unfreeze")
+                executeIfAlive(tweakExecutor) {
+                    // 1. Immediately break Doze / DeviceIdle so Telecom/Dialer gets CPU & display wake
+                    ShellUtils.fastCmd("dumpsys deviceidle unforce 2>/dev/null; cmd deviceidle unforce 2>/dev/null")
+                    // 2. Unfreeze Dialer & Telecom components immediately
+                    ShellUtils.fastCmd("am unfreeze com.google.android.dialer 2>/dev/null; am unfreeze com.android.phone 2>/dev/null; am set-standby-bucket com.google.android.dialer active 2>/dev/null")
+                    // 3. Instant CPU compute boost (respect cooldown & manual stage override; raise max before min)
+                    val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                    if (!ThermalManager.isCooldownActive && TweakManager.manualStageOverride == 0 && prefs.getInt("manual_stage_override", 0) == 0) {
+                        TweakManager.triggerTemporaryWakeupBoost()
+                        ShellUtils.fastCmd("chmod 666 /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null; cur_max=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || echo 0); [ \"\${cur_max:-0}\" -lt 1500000 ] && echo 1500000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; echo 1300000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null")
+                    }
+                }
+            } else if (state == TelephonyManager.EXTRA_STATE_IDLE) {
+                Log.d("AutoTweak", "📞 Call Finished/Idle")
+                executeIfAlive(tweakExecutor) {
+                    val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                    if (ThermalManager.isCooldownActive || TweakManager.isPostBootTurboActive) return@executeIfAlive
+                    if (!isScreenOn) {
+                        // Avoid clobbering saved GPS/Data/Sync if already in screen-off state
+                        if (!prefs.getBoolean("screen_off_state_saved", false)) {
+                            onScreenOff(prefs)
+                        } else if (TweakManager.manualStageOverride == 0 && prefs.getInt("manual_stage_override", 0) == 0) {
+                            lastAiMode = "AI_Sleeping"
+                            TweakManager.applyScreenOffSleep()
+                        }
+                    } else if (TweakManager.manualStageOverride == 0 && prefs.getInt("manual_stage_override", 0) == 0) {
+                        if (isPerAppActive && activePerAppMergedConfig != null) {
+                            isPerAppActive = false
+                            reevaluatePerAppHierarchy(lastForegroundApp)
+                        } else {
+                            lastAiMode = ""
+                            val savedMode = prefs.getString("selected_mode", "rbBalance") ?: "rbBalance"
+                            when (savedMode) {
+                                "rbPowerSaver" -> TweakManager.applyGlobalMode("Power Saver")
+                                "rbPerformance" -> TweakManager.applyGlobalMode("Performance")
+                                "rbStreaming" -> TweakManager.applyGlobalMode("Streaming")
+                                "rbAutomatic" -> {
+                                    val focus = prefs.getString("selected_focus", "rbFocusDaily") ?: "rbFocusDaily"
+                                    val load = calculateAppAiLoad(lastForegroundApp)
+                                    applyAiTweak(load, focus)
+                                }
+                                else -> TweakManager.applyGlobalMode("Balance")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -403,8 +492,9 @@ class AutoTweakService : Service() {
                 val scale = intent.getIntExtra(AndroidBatteryManager.EXTRA_SCALE, -1)
                 val plugged = intent.getIntExtra(AndroidBatteryManager.EXTRA_PLUGGED, 0)
 
-                tweakExecutor.execute {
+                executeIfAlive(tweakExecutor) {
                     val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                    val isBypassActive = prefs.getBoolean("battery_bypass_charging", false)
                     
                     // 1. Thermal check & High-Temp Charging Throttle (>= 46°C -> limit to 1000mA)
                     val tempCelsius = tempTenths / 10
@@ -413,17 +503,17 @@ class AutoTweakService : Service() {
                     }
 
                     if (plugged != 0) {
-                        if (tempCelsius >= 46 && !isThermalChargingThrottled && !isChargingCutOffActive) {
+                        if (tempCelsius >= 46 && !isThermalChargingThrottled && !isChargingCutOffActive && !isBypassActive) {
                             Log.w("AutoTweak", "🔥 Battery high temperature (${tempCelsius}°C >= 46°C) while charging! Throttling charge current to 1000mA.")
                             BatteryManager.setChargeCurrent(1000)
                             isThermalChargingThrottled = true
                         } else if (tempCelsius <= 42 && isThermalChargingThrottled) {
-                            Log.i("AutoTweak", "❄️ Battery temperature cooled down (${tempCelsius}°C <= 42°C). Restoring normal charging current.")
-                            BatteryManager.restoreChargeCurrent()
+                            Log.i("AutoTweak", "❄️ Battery temperature cooled down (${tempCelsius}°C <= 42°C). Restoring configured charging current.")
+                            restoreConfiguredChargeCurrent(prefs)
                             isThermalChargingThrottled = false
                         }
                     } else if (isThermalChargingThrottled) {
-                        BatteryManager.restoreChargeCurrent()
+                        restoreConfiguredChargeCurrent(prefs)
                         isThermalChargingThrottled = false
                     }
 
@@ -440,17 +530,23 @@ class AutoTweakService : Service() {
                                     isChargingCutOffActive = true
                                 } else if (battPct <= (limitPercent - 5) && isChargingCutOffActive) {
                                     Log.d("AutoTweak", "⚡ Battery dropped below threshold ($battPct% <= ${limitPercent - 5}%) -> Resuming charging!")
-                                    BatteryManager.setChargingEnabled(true)
+                                    if (!isBypassActive) {
+                                        BatteryManager.setChargingEnabled(true)
+                                    }
                                     isChargingCutOffActive = false
                                 }
                             } else if (isChargingCutOffActive) {
-                                BatteryManager.setChargingEnabled(true)
+                                if (!isBypassActive) {
+                                    BatteryManager.setChargingEnabled(true)
+                                }
                                 isChargingCutOffActive = false
                             }
                         } else {
                             if (isChargingCutOffActive) {
                                 Log.d("AutoTweak", "⚡ Charger unplugged -> Resetting charging cut-off state")
-                                BatteryManager.setChargingEnabled(true)
+                                if (!isBypassActive) {
+                                    BatteryManager.setChargingEnabled(true)
+                                }
                                 isChargingCutOffActive = false
                             }
                         }
@@ -500,6 +596,13 @@ class AutoTweakService : Service() {
         } else {
             registerReceiver(batteryThermalReceiver, battFilter)
         }
+
+        val callFilter = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(telephonyCallReceiver, callFilter, RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(telephonyCallReceiver, callFilter)
+        }
         
         val networkRequest = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -522,8 +625,6 @@ class AutoTweakService : Service() {
             addAction("android.net.wifi.WIFI_AP_STATE_CHANGED")
             addAction("android.net.conn.TETHER_STATE_CHANGED")
             addAction("android.hardware.usb.action.USB_STATE")
-            addAction(Intent.ACTION_POWER_CONNECTED)
-            addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(wifiStateReceiver, wifiFilter, RECEIVER_NOT_EXPORTED)
@@ -577,10 +678,12 @@ class AutoTweakService : Service() {
                 Log.d("AutoTweak", "AudioPlaybackCallback successfully registered for Equalizer Guard")
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audioManager != null) {
-                audioManager?.addOnModeChangedListener(tweakExecutor, AudioManager.OnModeChangedListener { mode ->
+                val listener = AudioManager.OnModeChangedListener { mode ->
                     Log.d("AutoTweak", "Audio Mode Changed: $mode")
                     handleVideoCallStateChanged()
-                })
+                }
+                audioModeChangedListener = listener
+                audioManager?.addOnModeChangedListener(tweakExecutor, listener)
                 Log.d("AutoTweak", "AudioManager.OnModeChangedListener successfully registered for Call detection")
             }
 
@@ -601,21 +704,20 @@ class AutoTweakService : Service() {
             Log.e("AutoTweak", "Failed to register audio callbacks: ${e.message}")
         }
 
-        tweakExecutor.execute {
-            if (isServiceDestroyed) return@execute
+        executeIfAlive(tweakExecutor) {
             handleVideoCallStateChanged()
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             AppEventService.enableViaRoot(packageName)
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             ShellUtils.fastCmd("dumpsys deviceidle whitelist +$packageName; cmd deviceidle whitelist +$packageName 2>/dev/null; am set-standby-bucket $packageName active 2>/dev/null; settings put global master_sync_enabled 1 2>/dev/null; settings put system power_sleep_tight_activated 0 2>/dev/null; dumpsys deviceidle unforce 2>/dev/null")
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             ThermalManager.checkAndRecoverCooldown(this)
             checkAndRecoverBootTurbo(this@AutoTweakService)
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             FreezerManager.cleanLegacySuspendedApps(this@AutoTweakService)
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             FreezerManager.pruneUninstalledPackages(this@AutoTweakService)
-            if (isServiceDestroyed) return@execute
+            if (isServiceDestroyed) return@executeIfAlive
             UpdateShieldManager.enforceAllShields(this@AutoTweakService)
 
             // Auto-initialize Studio Equalizer DSP in background on service startup
@@ -722,7 +824,7 @@ class AutoTweakService : Service() {
 
                 audioPauseDebounceRunnable?.let { equalizerFreezeHandler?.removeCallbacks(it) }
                 audioPauseDebounceRunnable = Runnable {
-                    tweakExecutor.execute {
+                    executeIfAlive(tweakExecutor) {
                         val isStillPlaying = audioManager?.isMusicActive == true || FreezerManager.getActivePlayingAudioPackages(this@AutoTweakService).isNotEmpty()
                         if (!isStillPlaying) {
                             Log.d("AutoTweak", "⏸️ 4s elapsed with no audio -> Evaluating DSP sleep state")
@@ -737,7 +839,7 @@ class AutoTweakService : Service() {
 
                 equalizerFreezeRunnable?.let { equalizerFreezeHandler?.removeCallbacks(it) }
                 equalizerFreezeRunnable = Runnable {
-                    tweakExecutor.execute {
+                    executeIfAlive(tweakExecutor) {
                         val isStillPlaying = audioManager?.isMusicActive == true || FreezerManager.getActivePlayingAudioPackages(this@AutoTweakService).isNotEmpty()
                         if (!isStillPlaying) {
                             // Put internal Studio DSP hardware to sleep (0% CPU, 0 battery drain)
@@ -767,7 +869,7 @@ class AutoTweakService : Service() {
             if (pkg.isNotBlank() && (pkg != lastForegroundApp || isPhoneControlResuming)) {
                 val previousApp = lastForegroundApp
                 lastForegroundApp = pkg
-                tweakExecutor.execute {
+                executeIfAlive(tweakExecutor) {
                     handleForegroundAppTransition(previousApp, pkg)
                 }
             }
@@ -776,7 +878,7 @@ class AutoTweakService : Service() {
 
         // 2. Targeted Recents Task / Dismiss Event (Debounced to prevent false freeze during app launch)
         if (action == ACTION_RECENTS_CHANGED) {
-            tweakExecutor.execute {
+            executeIfAlive(tweakExecutor) {
                 reevaluatePerAppHierarchy(lastForegroundApp)
             }
             recentsFreezeRunnable?.let { equalizerFreezeHandler?.removeCallbacks(it) }
@@ -791,8 +893,8 @@ class AutoTweakService : Service() {
         // 2. AI Update Signal
         if (action == "com.example.phonecontrol.ACTION_AI_TICK") {
             val load = intent.getIntExtra("load", 0)
-            tweakExecutor.execute {
-                if (isPerAppActive || activePerAppMergedConfig != null) return@execute
+            executeIfAlive(tweakExecutor) {
+                if (isPerAppActive || activePerAppMergedConfig != null) return@executeIfAlive
                 val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
                 val focus = prefs.getString("selected_focus", "rbFocusDaily")
                 applyAiTweak(load, focus ?: "rbFocusDaily")
@@ -803,10 +905,23 @@ class AutoTweakService : Service() {
         // 3. Instant AI Focus / Mode Re-apply Signal
         if (action == "com.example.phonecontrol.ACTION_REAPPLY_AI") {
             lastAiMode = ""
-            tweakExecutor.execute {
-                checkAndApplyDynamicAiTweak()
+            executeIfAlive(tweakExecutor) {
+                if (isPerAppActive && activePerAppMergedConfig != null) {
+                    isPerAppActive = false
+                    reevaluatePerAppHierarchy(lastForegroundApp)
+                } else {
+                    checkAndApplyDynamicAiTweak()
+                }
             }
-            aiTickerHandler?.post { if (!isServiceDestroyed) startAiTicker() }
+            aiTickerHandler?.post {
+                if (!isServiceDestroyed) {
+                    if (getSharedPreferences("prefs", MODE_PRIVATE).getString("selected_mode", "rbBalance") == "rbAutomatic") {
+                        startAiTicker()
+                    } else {
+                        stopAiTicker()
+                    }
+                }
+            }
             return START_STICKY
         }
 
@@ -817,7 +932,7 @@ class AutoTweakService : Service() {
         }
 
         // 5. Service Startup & Mode Adaptation Checks
-        tweakExecutor.execute {
+        executeIfAlive(tweakExecutor) {
             val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
             prefs.edit().remove("user_saved_auto_rotate").apply()
             BackupManager.ensureStorageStructure()
@@ -839,6 +954,19 @@ class AutoTweakService : Service() {
             } else {
                 prefs.edit().remove("active_ai_label").apply()
                 aiTickerHandler?.post { stopAiTicker() }
+                if (!TweakManager.isPostBootTurboActive &&
+                    TweakManager.manualStageOverride == 0 &&
+                    prefs.getInt("manual_stage_override", 0) == 0 &&
+                    !isPerAppActive &&
+                    activePerAppMergedConfig == null) {
+                    val manualMode = when (prefs.getString("selected_mode", "rbBalance")) {
+                        "rbPowerSaver" -> "Power Saver"
+                        "rbPerformance" -> "Performance"
+                        "rbStreaming" -> "Streaming"
+                        else -> "Balance"
+                    }
+                    TweakManager.applyGlobalMode(manualMode)
+                }
             }
 
             handleWirelessAdbSmartPort()
@@ -848,7 +976,7 @@ class AutoTweakService : Service() {
     }
 
     fun isVideoCallActive(): Boolean {
-        val hasCamera = activeCameras.isNotEmpty() || isCameraInUse
+        val hasCamera = activeCameras.isNotEmpty() || activeCameraOps.isNotEmpty()
         val audioMode = audioManager?.mode ?: AudioManager.MODE_NORMAL
         val isCallAudio = audioMode == AudioManager.MODE_IN_COMMUNICATION || audioMode == AudioManager.MODE_IN_CALL
         val isNowActive = hasCamera || isCallAudio
@@ -925,7 +1053,7 @@ class AutoTweakService : Service() {
 
         val runnable = Runnable {
             backgroundFreezeJobs.remove(pkg)
-            freezerExecutor.execute {
+            executeIfAlive(freezerExecutor) {
                 val isStillForeground = (lastForegroundApp == pkg)
                 val isVisible = FreezerManager.isAppCurrentlyVisible(pkg)
                 val isAudio = FreezerManager.getActivePlayingAudioPackages(this@AutoTweakService).contains(pkg)
@@ -934,13 +1062,13 @@ class AutoTweakService : Service() {
                 // 🛡️ RECENT TASKS IMMUNITY: If user still has the app in Recents (multitasking), do NOT kill it!
                 if (RecentTasksManager.isAppInRecents(pkg)) {
                     Log.d("AutoTweak", "🛡️ Multitasking Guard: $pkg is alive in Recents -> Skipping background freeze")
-                    return@execute
+                    return@executeIfAlive
                 }
 
                 // 🛡️ CRITICAL LAUNCH & ACTIVE SESSION GUARD:
                 if (FreezerManager.isRecentlyLaunched(pkg, 30000L) || FreezerManager.isAppActiveSession(pkg)) {
                     Log.d("AutoTweak", "🛡️ Launch Grace Guard: $pkg was recently launched or is active session -> Skipping background freeze")
-                    return@execute
+                    return@executeIfAlive
                 }
 
                 if (!isStillForeground && !isVisible && !isAudio && !allSafeApps.contains(pkg)) {
@@ -1001,7 +1129,7 @@ class AutoTweakService : Service() {
         // 4. Fallback verification for Recents swipe: When returning to launcher/home, re-check recents after 500ms
         if (RecentTasksManager.isIgnoredSystemPackage(newPkg)) {
             equalizerFreezeHandler?.postDelayed({
-                tweakExecutor.execute {
+                executeIfAlive(tweakExecutor) {
                     reevaluatePerAppHierarchy(newPkg)
                 }
                 triggerFreezerDispatch(newPkg, forceRecentsSweep = true)
@@ -1012,7 +1140,7 @@ class AutoTweakService : Service() {
     private fun triggerFreezerDispatch(currentForeground: String, forceRecentsSweep: Boolean = false) {
         if (!FreezerManager.isAutoFreezeEnabled(this)) return
 
-        freezerExecutor.execute {
+        executeIfAlive(freezerExecutor) {
             // 1. Register foreground app if it's a real user application (grants 0ms immunity + unfreezes)
             if (currentForeground.isNotBlank() &&
                 !RecentTasksManager.isIgnoredSystemPackage(currentForeground) &&
@@ -1192,14 +1320,34 @@ class AutoTweakService : Service() {
                     TweakManager.applyInputBoost(true)
                 }
 
-                // Process Priority for games & performance apps
+                // Process Priority for games & performance apps (revert packages no longer prioritized)
+                val newProcPkgs = mutableSetOf<String>()
+                val newNetPkgs = mutableSetOf<String>()
                 for (p in activeRulePackages) {
                     if (mergedConfig.mode == "Performance" || games.contains(p)) {
-                        TweakManager.applyProcessPriority(p, true)
+                        newProcPkgs.add(p)
                     }
                     if (games.contains(p) && turboPrefs.getBoolean("auto_ping_enabled", true)) {
-                        TweakManager.setNetworkPriority(this, p, true)
+                        newNetPkgs.add(p)
                     }
+                }
+                val staleProc = prioritizedProcessPackages.toSet() - newProcPkgs
+                for (p in staleProc) {
+                    TweakManager.applyProcessPriority(p, false)
+                    prioritizedProcessPackages.remove(p)
+                }
+                val staleNet = prioritizedNetworkPackages.toSet() - newNetPkgs
+                for (p in staleNet) {
+                    TweakManager.setNetworkPriority(this, p, false)
+                    prioritizedNetworkPackages.remove(p)
+                }
+                for (p in newProcPkgs) {
+                    TweakManager.applyProcessPriority(p, true)
+                    prioritizedProcessPackages.add(p)
+                }
+                for (p in newNetPkgs) {
+                    TweakManager.setNetworkPriority(this, p, true)
+                    prioritizedNetworkPackages.add(p)
                 }
 
                 // Automation: Auto Bypass Charging
@@ -1286,6 +1434,16 @@ class AutoTweakService : Service() {
                     BatteryManager.setBypassCharging(this, savedBypass)
                     isPerAppBypassActive = false
                 }
+
+                // Revert Process Priority & Network Priority granted during Per-App profile
+                for (p in prioritizedProcessPackages.toSet()) {
+                    TweakManager.applyProcessPriority(p, false)
+                }
+                prioritizedProcessPackages.clear()
+                for (p in prioritizedNetworkPackages.toSet()) {
+                    TweakManager.setNetworkPriority(this, p, false)
+                }
+                prioritizedNetworkPackages.clear()
 
                 // Restore Gaming DND
                 if (isPerAppDndActive) {
@@ -1493,19 +1651,17 @@ class AutoTweakService : Service() {
             override fun run() {
                 if (isServiceDestroyed) return
                 if (isScreenOn) {
-                    tweakExecutor.execute {
-                        if (!isServiceDestroyed) {
-                            checkAndApplyDynamicAiTweak()
-                        }
+                    executeIfAlive(tweakExecutor) {
+                        checkAndApplyDynamicAiTweak()
                     }
                 }
                 if (!isServiceDestroyed) {
-                    aiTickerHandler?.postDelayed(this, 1500)
+                    aiTickerHandler?.postDelayed(this, 3000)
                 }
             }
         }
         if (!isServiceDestroyed) {
-            aiTickerHandler?.postDelayed(aiTickerRunnable!!, 1500)
+            aiTickerHandler?.postDelayed(aiTickerRunnable!!, 3000)
         }
     }
 
@@ -1724,6 +1880,7 @@ class AutoTweakService : Service() {
         val superDozePrefs = getSharedPreferences("super_doze_prefs", MODE_PRIVATE)
         val isSuperDoze = prefs.getBoolean("super_doze_enabled", false)
         val isForceDoze = prefs.getBoolean("batt_force_doze_enabled", false)
+        val alreadySaved = prefs.getBoolean("screen_off_state_saved", false)
 
         // 1. Core Parking
         if (isSuperDoze && superDozePrefs.getBoolean("deep_parking_enabled", true)) {
@@ -1752,7 +1909,9 @@ class AutoTweakService : Service() {
                 } catch (e: Exception) {
                     ShellUtils.fastCmdResult("settings get global master_sync_enabled").trim() == "1"
                 }
-                superDozePrefs.edit().putBoolean("user_saved_sync_state", currentSync).apply()
+                if (!alreadySaved) {
+                    superDozePrefs.edit().putBoolean("user_saved_sync_state", currentSync).apply()
+                }
                 if (currentSync) {
                     ShellUtils.fastCmd("settings put global master_sync_enabled 0")
                 }
@@ -1762,7 +1921,9 @@ class AutoTweakService : Service() {
             }
             if (isSuperDoze && superDozePrefs.getBoolean("radio_off_enabled", false)) {
                 val currentData = ShellUtils.runAsRoot("settings get global mobile_data").output.trim() == "1"
-                superDozePrefs.edit().putBoolean("user_saved_mobile_data", currentData).apply()
+                if (!alreadySaved) {
+                    superDozePrefs.edit().putBoolean("user_saved_mobile_data", currentData).apply()
+                }
                 if (currentData) {
                     ShellUtils.fastCmd("svc data disable")
                 }
@@ -1793,22 +1954,30 @@ class AutoTweakService : Service() {
         // 6. GPS Auto-Saver on Screen OFF with State Preservation
         if (prefs.getBoolean("gps_auto_saver_enabled", false)) {
             val currentLocMode = TweakManager.getLocationMode(this@AutoTweakService)
-            prefs.edit().putInt("user_saved_location_mode", currentLocMode).apply()
+            if (!alreadySaved) {
+                prefs.edit().putInt("user_saved_location_mode", currentLocMode).apply()
+            }
             if (currentLocMode != 0) {
                 TweakManager.setLocationMode(0)
             }
         }
 
+        if (!alreadySaved) {
+            prefs.edit().putBoolean("screen_off_state_saved", true).apply()
+        }
+
         // 7. Standby Guard
         if (prefs.getBoolean("standby_guard_active", false) || prefs.getBoolean("standby_guard_enabled", false)) {
             val result = ShellUtils.runAsRoot("pm list packages -3 | cut -d ':' -f2")
-            val packages = result.output.split("\n").filter { it.isNotBlank() }
+            if (result.isSuccess) {
+                val packages = result.output.split("\n").map { it.trim() }.filter { it.isNotBlank() }
 
-            for (pkg in packages) {
-                if (!allSafeApps.contains(pkg)) {
-                    ShellUtils.fastCmd("am set-standby-bucket $pkg restricted 2>/dev/null")
-                } else {
-                    ShellUtils.fastCmd("am set-standby-bucket $pkg active 2>/dev/null")
+                for (pkg in packages) {
+                    if (!allSafeApps.contains(pkg)) {
+                        ShellUtils.fastCmd("am set-standby-bucket $pkg restricted 2>/dev/null")
+                    } else {
+                        ShellUtils.fastCmd("am set-standby-bucket $pkg active 2>/dev/null")
+                    }
                 }
             }
         }
@@ -1851,7 +2020,7 @@ class AutoTweakService : Service() {
     }
 
     private fun executeScreenOffFreeze(allSafeApps: Set<String>) {
-        freezerExecutor.execute {
+        executeIfAlive(freezerExecutor) {
             val frozenApps = FreezerManager.getFrozenApps(this@AutoTweakService) + FreezerManager.getSpecialFreezeApps(this@AutoTweakService)
             val activeAudioApps = FreezerManager.getActivePlayingAudioPackages(this@AutoTweakService)
 
@@ -1957,10 +2126,20 @@ class AutoTweakService : Service() {
         val killSensorsActive = prefs.getBoolean("battery_kill_sensors", false)
         val privacySensorsActive = prefs.getBoolean("battery_privacy_sensors", false)
 
-        // Only restore sensor privacy if it was actually toggled off by screen-off triggers
-        if (!indivBlockActive && (killSensorsActive || privacySensorsActive)) {
+        // Only restore sensor privacy if privacy shield is NOT enabled and it was toggled off by screen-off kill
+        if (!indivBlockActive && !privacySensorsActive && killSensorsActive) {
             SensorManager.setSensorsEnabled(this@AutoTweakService, true)
         }
+
+        // Clear screen-off snapshot guard so the next real screen-off captures fresh user states
+        prefs.edit()
+            .putBoolean("screen_off_state_saved", false)
+            .remove("user_saved_location_mode")
+            .apply()
+        superDozePrefs.edit()
+            .remove("user_saved_mobile_data")
+            .remove("user_saved_sync_state")
+            .apply()
 
         TweakManager.applyWakelockBlocker(false)
         sendSafeUiUpdate()
@@ -1974,7 +2153,16 @@ class AutoTweakService : Service() {
                 audioManager?.unregisterAudioPlaybackCallback(audioPlaybackCallback)
             }
         } catch (e: Exception) {}
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (audioModeChangedListener as? AudioManager.OnModeChangedListener)?.let {
+                    audioManager?.removeOnModeChangedListener(it)
+                }
+            }
+            audioModeChangedListener = null
+        } catch (e: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) {}
+        try { unregisterReceiver(telephonyCallReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(batteryThermalReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(wifiStateReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(packageReceiver) } catch (e: Exception) {}

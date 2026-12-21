@@ -1,8 +1,10 @@
 package com.example.phonecontrol
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.StatFs
 import android.util.Log
+import java.io.File
 
 object StorageManager {
 
@@ -36,8 +38,8 @@ object StorageManager {
         onProgress("Invoking SD Maid cache trimmer (pm trim-caches 128G)...")
         val trimOut = ShellUtils.runAsRoot("pm trim-caches 128G", 30000).output
 
-        onProgress("Sweeping orphaned temp files in /data/local/tmp...")
-        ShellUtils.runAsRoot("rm -rf /data/local/tmp/* 2>/dev/null", 10000)
+        onProgress("Sweeping stale PhoneControl temp files in /data/local/tmp...")
+        ShellUtils.runAsRoot("find /data/local/tmp -maxdepth 1 -name 'pc_*' -mmin +60 -exec rm -rf {} + 2>/dev/null", 10000)
 
         onProgress("Purging gallery thumbnail cache (.thumbnails)...")
         ShellUtils.runAsRoot("rm -rf /sdcard/DCIM/.thumbnails/* /sdcard/Pictures/.thumbnails/* 2>/dev/null", 10000)
@@ -60,24 +62,35 @@ object StorageManager {
      * Optimizes SQLite databases for key system and user apps.
      */
     fun vacuumDatabases(onProgress: (String) -> Unit): Int {
-        val check = ShellUtils.fastCmdResult("which sqlite3", 1000).trim()
-        if (check.isBlank() || check.contains("not found")) {
+        if (!ShellUtils.runAsRoot("command -v sqlite3", 2000).isSuccess) {
             onProgress("sqlite3 CLI not present on device. Skipping safely.")
             return 0
         }
         var optimizedCount = 0
+        // Skip live system provider databases (settings.db, contacts2.db, etc.) to avoid corruption.
         val dbPaths = listOf(
-            "/data/user/0/com.android.providers.settings/databases/settings.db",
-            "/data/user/0/com.android.providers.contacts/databases/contacts2.db",
             "/data/user/0/com.whatsapp/databases/msgstore.db",
             "/data/user/0/com.whatsapp/databases/wa.db",
             "/data/user/0/com.instagram.android/databases/direct.db"
         )
 
         for (path in dbPaths) {
+            val pkg = path.removePrefix("/data/user/0/").substringBefore("/")
+            if (!ShellUtils.isValidPackageName(pkg)) continue
+            val qPath = ShellUtils.shellQuote(path)
+            if (!ShellUtils.runAsRoot("test -f $qPath", 5000).isSuccess) continue
+
+            val qPkg = ShellUtils.shellQuote(pkg)
+            onProgress("Stopping $pkg before optimizing ${path.substringAfterLast("/")}...")
+            ShellUtils.runAsRoot("am force-stop $qPkg 2>/dev/null", 10000)
+            if (ShellUtils.runAsRoot("pidof $qPkg", 2000).isSuccess) {
+                onProgress("Skipping active app database: ${path.substringAfterLast("/")}")
+                continue
+            }
+
             onProgress("Optimizing: ${path.substringAfterLast("/")}")
-            val result = ShellUtils.runAsRoot("sqlite3 $path 'VACUUM;'")
-            if (result.exitCode == 0) optimizedCount++
+            val result = ShellUtils.runAsRoot("sqlite3 $qPath 'VACUUM;'", 60000)
+            if (result.isSuccess) optimizedCount++
         }
         return optimizedCount
     }
@@ -123,21 +136,30 @@ object StorageManager {
      */
     fun scanOrphanedResidue(context: Context, onProgress: (String) -> Unit): OrphanScanResult {
         onProgress("Reading complete installed package registry across all users...")
-        
-        // Fetch full list of packages including uninstalled-for-user-0 and disabled apps
-        val pmListCmd = ShellUtils.runAsRoot("pm list packages -u -a 2>/dev/null", 15000)
-        val installed = if (pmListCmd.exitCode == 0 && pmListCmd.output.isNotBlank()) {
-            pmListCmd.output.lines()
-                .map { it.trim().removePrefix("package:").trim() }
-                .filter { it.isNotBlank() }
-                .toSet()
-        } else {
-            try {
-                context.packageManager.getInstalledPackages(0).map { it.packageName }.toSet()
-            } catch (e: Exception) {
-                emptySet()
-            }
+
+        // Fetch complete untruncated list of packages including uninstalled-for-user-0 and disabled apps
+        val pmListCmd = ShellUtils.runAsRootUntruncated("pm list packages -u -a", 20000)
+        if (pmListCmd.exitCode != 0 || pmListCmd.output.isBlank()) {
+            onProgress("Aborting orphan scan: failed to read complete package list.")
+            return OrphanScanResult(0L, formatSize(0L), emptyList())
         }
+        val packageLines = pmListCmd.output.lines()
+            .map { it.trim() }
+            .filter { it.startsWith("package:") }
+        if (packageLines.isEmpty()) {
+            onProgress("Aborting orphan scan: package list output was invalid.")
+            return OrphanScanResult(0L, formatSize(0L), emptyList())
+        }
+        val pmFallback = try {
+            val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
+            context.packageManager.getInstalledPackages(flags).map { it.packageName }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+        val installed = packageLines
+            .map { it.removePrefix("package:").trim() }
+            .filter { it.isNotBlank() }
+            .toSet() + pmFallback
 
         val scanTargets = listOf(
             Pair("/data/data", "Internal (/data/data)"),
@@ -158,16 +180,18 @@ object StorageManager {
 
         for ((basePath, partitionName) in scanTargets) {
             onProgress("Scanning $partitionName for corpse folders...")
-            val listOutput = ShellUtils.runAsRoot("ls -1 '$basePath' 2>/dev/null", 10000).output
-            val dirNames = listOutput.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+            val qBasePath = ShellUtils.shellQuote(basePath)
+            val listRes = ShellUtils.runAsRootUntruncated("ls -1 $qBasePath", 15000)
+            if (listRes.exitCode != 0 || listRes.output.isBlank()) continue
+            val dirNames = listRes.output.split("\n").map { it.trim() }.filter { it.isNotBlank() }
 
             for (dir in dirNames) {
                 if (dir.startsWith(".") || systemDirsToIgnore.contains(dir)) continue
-                // Valid android package names must contain at least one dot (e.g. com.something)
-                if (!dir.contains(".")) continue
+                if (!ShellUtils.isValidPackageName(dir)) continue
 
                 if (!installed.contains(dir)) {
                     val fullPath = "$basePath/$dir"
+                    if (!ShellUtils.isPathContained(fullPath, basePath)) continue
                     onProgress("Found corpse: $dir ($partitionName)...")
                     val qFullPath = ShellUtils.shellQuote(fullPath)
                     val sizeOut = ShellUtils.runAsRoot("du -sb $qFullPath 2>/dev/null | cut -f1", 10000).output.trim()
@@ -199,16 +223,32 @@ object StorageManager {
      * Deletes orphaned corpse folders and reclaims disk space.
      */
     fun cleanOrphanedResidue(items: List<OrphanedItem>, onProgress: (String) -> Unit): Long {
+        val allowedBases = listOf(
+            "/data/data",
+            "/data/user_de/0",
+            "/sdcard/Android/obb",
+            "/sdcard/Android/data",
+            "/sdcard/Android/media"
+        )
         var freedBytes = 0L
         for (item in items) {
+            if (!ShellUtils.isValidPackageName(item.packageName)) continue
+            val isContained = allowedBases.any { base ->
+                val canonicalBase = try { File(base).canonicalPath } catch (_: Exception) { base }
+                val canonicalTarget = try { File(item.path).canonicalPath } catch (_: Exception) { "" }
+                ShellUtils.isPathContained(item.path, base) &&
+                    canonicalTarget != canonicalBase &&
+                    File(item.path).name == item.packageName
+            }
+            if (!isContained) {
+                Log.w("StorageManager", "Skipping unsafe orphan path: ${item.path}")
+                continue
+            }
             onProgress("Purging corpse: ${item.packageName} (${item.sizeReadable})...")
             val qPath = ShellUtils.shellQuote(item.path)
             val res = ShellUtils.runAsRoot("rm -rf $qPath", 15000)
             if (res.exitCode == 0) {
                 freedBytes += item.sizeBytes
-            }
-            if (ShellUtils.isValidPackageName(item.packageName)) {
-                ShellUtils.runAsRoot("pm uninstall --all-users ${item.packageName} 2>/dev/null", 10000)
             }
         }
         ShellUtils.runAsRoot("sync", 10000)

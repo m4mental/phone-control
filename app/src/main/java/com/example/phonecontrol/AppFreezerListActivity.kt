@@ -81,6 +81,9 @@ class AppFreezerListActivity : AppCompatActivity() {
             "com.android.systemui",
             "com.android.phone",
             "com.android.server.telecom",
+            "com.android.server.telecomui",
+            "com.google.android.dialer",
+            "com.nothing.phone",
             "com.android.providers.media",
             "com.android.providers.media.module",
             "com.android.providers.settings",
@@ -242,17 +245,29 @@ class AppFreezerListActivity : AppCompatActivity() {
             }
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             val isMusicPlaying = audioManager?.isMusicActive == true
-            val isFrozen = FreezerManager.isAppFrozen(detectedPkg)
+            detectedEqText = if (isMusicPlaying) "Target: $appLabel • 🎵 Playing" else "Target: $appLabel • Checking..."
+            detectedEqColor = if (isMusicPlaying) Color.parseColor("#00E676") else Color.parseColor("#FFD700")
 
-            val statusSuffix = when {
-                isMusicPlaying -> " • 🎵 Playing"
-                isFrozen -> " • ❄️ Hibernated"
-                else -> " • ⏸️ Paused"
+            thread {
+                val isFrozen = FreezerManager.isAppFrozen(detectedPkg)
+                val statusSuffix = when {
+                    isMusicPlaying -> " • 🎵 Playing"
+                    isFrozen -> " • ❄️ Hibernated"
+                    else -> " • ⏸️ Paused"
+                }
+                val nextText = "Target: $appLabel$statusSuffix"
+                val nextColor = if (isMusicPlaying) Color.parseColor("#00E676")
+                else if (isFrozen) Color.parseColor("#00E5FF")
+                else Color.parseColor("#FFD700")
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    detectedEqText = nextText
+                    detectedEqColor = nextColor
+                    if (::normalAdapter.isInitialized) {
+                        normalAdapter.notifyItemChanged(0)
+                    }
+                }
             }
-            detectedEqText = "Target: $appLabel$statusSuffix"
-            detectedEqColor = if (isMusicPlaying) Color.parseColor("#00E676")
-            else if (isFrozen) Color.parseColor("#00E5FF")
-            else Color.parseColor("#FFD700")
         } else {
             detectedEqText = "No Equalizer App Found"
             detectedEqColor = Color.GRAY
@@ -273,10 +288,17 @@ class AppFreezerListActivity : AppCompatActivity() {
         val frozenApps = FreezerManager.getFrozenApps(this)
         val specialApps = FreezerManager.getSpecialFreezeApps(this)
 
-        // 1. CACHE-FIRST: Instant 0ms render from memory cache
-        if (cachedNormalItems != null) normalDisplayItems = cachedNormalItems!!
-        if (cachedSpecialItems != null) specialDisplayItems = cachedSpecialItems!!
-        if (cachedImmunityItems != null) immunityDisplayItems = cachedImmunityItems!!
+        // 1. CACHE-FIRST: Instant 0ms render from unfiltered memory cache
+        val initialFilter = selectedCategoryFilter
+        cachedNormalItems?.let { items ->
+            normalDisplayItems = if (initialFilter == null) items else items.filter { it.category == initialFilter }
+        }
+        cachedSpecialItems?.let { items ->
+            specialDisplayItems = if (initialFilter == null) items else items.filter { it.category == initialFilter }
+        }
+        cachedImmunityItems?.let { items ->
+            immunityDisplayItems = if (initialFilter == null) items else items.filter { it.category == initialFilter }
+        }
 
         if (::normalAdapter.isInitialized) normalAdapter.notifyDataSetChanged()
         if (::specialAdapter.isInitialized) specialAdapter.notifyDataSetChanged()
@@ -293,10 +315,9 @@ class AppFreezerListActivity : AppCompatActivity() {
             val normalPkgs = frozenApps.filter { !specialApps.contains(it) }
             val specialPkgs = specialApps
 
-            val freshNormalItems = normalPkgs.mapNotNull { entry ->
+            val freshNormalItems = normalPkgs.map { entry ->
                 val (pkg, userId) = FreezerManager.parsePackageKey(entry)
                 val cat = AppCategory.fromUserId(userId)
-                if (selectedCategoryFilter != null && cat != selectedCategoryFilter) return@mapNotNull null
 
                 val matchedApp = allProfileApps.find { it.packageName == pkg && it.userId == userId }
                 val name = matchedApp?.label ?: try {
@@ -330,10 +351,9 @@ class AppFreezerListActivity : AppCompatActivity() {
                 )
             }.sortedBy { it.name.lowercase() }
 
-            val freshSpecialItems = specialPkgs.mapNotNull { entry ->
+            val freshSpecialItems = specialPkgs.map { entry ->
                 val (pkg, userId) = FreezerManager.parsePackageKey(entry)
                 val cat = AppCategory.fromUserId(userId)
-                if (selectedCategoryFilter != null && cat != selectedCategoryFilter) return@mapNotNull null
 
                 val matchedApp = allProfileApps.find { it.packageName == pkg && it.userId == userId }
                 val name = matchedApp?.label ?: try {
@@ -368,7 +388,7 @@ class AppFreezerListActivity : AppCompatActivity() {
             }.sortedBy { it.name.lowercase() }
 
             val freshImmunityItems = freshNormalItems.map { normalItem ->
-                val isImmune = fgsImmuneSet.contains(normalItem.key) || fgsImmuneSet.contains(normalItem.pkg)
+                val isImmune = if (normalItem.userId != 0) fgsImmuneSet.contains(normalItem.key) else (fgsImmuneSet.contains(normalItem.key) || fgsImmuneSet.contains(normalItem.pkg))
                 val prevItem = cachedImmunityItems?.find { it.key == normalItem.key }
                 ImmunityDisplayItem(
                     key = normalItem.key,
@@ -389,9 +409,10 @@ class AppFreezerListActivity : AppCompatActivity() {
             // 1. Publish Normal and Special lists immediately with zero blocking delay
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                normalDisplayItems = freshNormalItems
-                specialDisplayItems = freshSpecialItems
-                immunityDisplayItems = freshImmunityItems
+                val currentFilter = selectedCategoryFilter
+                normalDisplayItems = if (currentFilter == null) freshNormalItems else freshNormalItems.filter { it.category == currentFilter }
+                specialDisplayItems = if (currentFilter == null) freshSpecialItems else freshSpecialItems.filter { it.category == currentFilter }
+                immunityDisplayItems = if (currentFilter == null) freshImmunityItems else freshImmunityItems.filter { it.category == currentFilter }
                 normalAdapter.notifyDataSetChanged()
                 specialAdapter.notifyDataSetChanged()
                 immunityAdapter.notifyDataSetChanged()
@@ -402,7 +423,7 @@ class AppFreezerListActivity : AppCompatActivity() {
                 val isImmune = if (normalItem.userId != 0) fgsImmuneSet.contains(normalItem.key) else (fgsImmuneSet.contains(normalItem.key) || fgsImmuneSet.contains(normalItem.pkg))
                 val isItemActive = if (normalItem.userId != 0) activeSet.contains(normalItem.key) else (activeSet.contains(normalItem.key) || activeSet.contains(normalItem.pkg))
                 val hasTask = if (isItemActive) {
-                    RecentTasksManager.hasActiveForegroundTask(normalItem.pkg)
+                    RecentTasksManager.hasActiveForegroundTask(normalItem.key)
                 } else {
                     false
                 }
@@ -421,7 +442,8 @@ class AppFreezerListActivity : AppCompatActivity() {
             cachedImmunityItems = updatedImmunityItems
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                immunityDisplayItems = updatedImmunityItems
+                val currentFilter = selectedCategoryFilter
+                immunityDisplayItems = if (currentFilter == null) updatedImmunityItems else updatedImmunityItems.filter { it.category == currentFilter }
                 immunityAdapter.notifyDataSetChanged()
             }
         }
@@ -579,10 +601,14 @@ class AppFreezerListActivity : AppCompatActivity() {
                     }
                     1 -> {
                         thread {
-                            ShellUtils.fastCmd("cmd package unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend $pkg 2>/dev/null")
-                            FreezerManager.setSpecialFreeze(this, key, false)
-                            FreezerManager.unfreezeApp(this, key)
+                            if (ShellUtils.isValidPackageName(pkg) && userId >= 0) {
+                                val qPkg = ShellUtils.shellQuote(pkg)
+                                val legacyFallback = if (userId == 0) "; pm unsuspend $qPkg 2>/dev/null" else ""
+                                ShellUtils.fastCmd("cmd package unsuspend --user $userId $qPkg 2>/dev/null; pm unsuspend --user $userId $qPkg 2>/dev/null$legacyFallback")
+                            }
+                            FreezerManager.removeAppFromFreezer(this, key)
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 refreshList(true)
                                 notifyWidgets()
                                 Toast.makeText(this, "Unsuspended & Restored $appName", Toast.LENGTH_SHORT).show()
@@ -591,10 +617,15 @@ class AppFreezerListActivity : AppCompatActivity() {
                     }
                     2 -> {
                         thread {
-                            ShellUtils.fastCmd("cmd package unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend $pkg 2>/dev/null")
+                            if (ShellUtils.isValidPackageName(pkg) && userId >= 0) {
+                                val qPkg = ShellUtils.shellQuote(pkg)
+                                val legacyFallback = if (userId == 0) "; pm unsuspend $qPkg 2>/dev/null" else ""
+                                ShellUtils.fastCmd("cmd package unsuspend --user $userId $qPkg 2>/dev/null; pm unsuspend --user $userId $qPkg 2>/dev/null$legacyFallback")
+                            }
                             FreezerManager.setSpecialFreeze(this, key, false)
                             FreezerManager.freezeApp(this, key, force = true, isManualUserAction = true)
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 refreshList(true)
                                 notifyWidgets()
                                 Toast.makeText(this, "Moved $appName to Normal Freezer", Toast.LENGTH_SHORT).show()
@@ -610,9 +641,14 @@ class AppFreezerListActivity : AppCompatActivity() {
                     }
                     4 -> {
                         thread {
-                            ShellUtils.fastCmd("cmd package unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend $pkg 2>/dev/null")
+                            if (ShellUtils.isValidPackageName(pkg) && userId >= 0) {
+                                val qPkg = ShellUtils.shellQuote(pkg)
+                                val legacyFallback = if (userId == 0) "; pm unsuspend $qPkg 2>/dev/null" else ""
+                                ShellUtils.fastCmd("cmd package unsuspend --user $userId $qPkg 2>/dev/null; pm unsuspend --user $userId $qPkg 2>/dev/null$legacyFallback")
+                            }
                             FreezerManager.removeAppFromFreezer(this, key)
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 refreshList(true)
                                 notifyWidgets()
                                 Toast.makeText(this, "Removed and restored $appName", Toast.LENGTH_SHORT).show()
@@ -713,7 +749,11 @@ class AppFreezerListActivity : AppCompatActivity() {
                 thread {
                     for (key in toRemove) {
                         val (pkg, userId) = FreezerManager.parsePackageKey(key)
-                        ShellUtils.fastCmd("cmd package unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend --user $userId $pkg 2>/dev/null; pm unsuspend $pkg 2>/dev/null")
+                        if (ShellUtils.isValidPackageName(pkg) && userId >= 0) {
+                            val qPkg = ShellUtils.shellQuote(pkg)
+                            val legacyFallback = if (userId == 0) "; pm unsuspend $qPkg 2>/dev/null" else ""
+                            ShellUtils.fastCmd("cmd package unsuspend --user $userId $qPkg 2>/dev/null; pm unsuspend --user $userId $qPkg 2>/dev/null$legacyFallback")
+                        }
                         FreezerManager.removeAppFromFreezer(this, key)
                     }
                     runOnUiThread {

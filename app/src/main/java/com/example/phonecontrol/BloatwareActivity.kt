@@ -22,6 +22,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class BloatwareActivity : AppCompatActivity() {
@@ -64,6 +65,12 @@ class BloatwareActivity : AppCompatActivity() {
 
     private lateinit var adapter: BloatAdapter
     private var selectedBrand = "DETECTED"
+    private val iconExecutor = Executors.newFixedThreadPool(2)
+
+    override fun onDestroy() {
+        iconExecutor.shutdownNow()
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -348,25 +355,47 @@ class BloatwareActivity : AppCompatActivity() {
     }
 
     private fun executeDisable(pkg: String, name: String) {
+        if (!ShellUtils.isValidPackageName(pkg)) {
+            Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
+            return
+        }
         thread {
-            ShellUtils.runAsRoot("pm disable-user --user 0 $pkg")
-            UadDebloatDatabase.recordDebloated(this, pkg, name)
+            val qPkg = ShellUtils.shellQuote(pkg)
+            val res = ShellUtils.runAsRoot("pm disable-user --user 0 $qPkg", 10000)
+            if (res.isSuccess) {
+                UadDebloatDatabase.recordDebloated(this, pkg, name)
+            }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                Toast.makeText(this, "$name debloated (saved to Undo History)", Toast.LENGTH_SHORT).show()
+                val msg = if (res.isSuccess) "$name debloated (saved to Undo History)" else "Failed to debloat $name"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 loadData()
             }
         }
     }
 
     private fun executeRestore(pkg: String, name: String) {
+        if (!ShellUtils.isValidPackageName(pkg)) {
+            Toast.makeText(this, "Invalid package name", Toast.LENGTH_SHORT).show()
+            return
+        }
         thread {
-            val restoreCmd = "pm default-state --user 0 $pkg 2>/dev/null; pm unhide $pkg 2>/dev/null; pm enable $pkg 2>/dev/null; cmd package unsuspend --user 0 $pkg 2>/dev/null; pm unsuspend $pkg 2>/dev/null; cmd package install-existing $pkg 2>/dev/null; am unfreeze $pkg 2>/dev/null"
-            ShellUtils.runAsRoot(restoreCmd)
-            UadDebloatDatabase.removeUndo(this, pkg)
+            val qPkg = ShellUtils.shellQuote(pkg)
+            val r1 = ShellUtils.runAsRoot("pm default-state --user 0 $qPkg 2>/dev/null", 8000)
+            val r2 = ShellUtils.runAsRoot("pm unhide $qPkg 2>/dev/null", 8000)
+            val r3 = ShellUtils.runAsRoot("pm enable $qPkg 2>/dev/null", 8000)
+            val r4 = ShellUtils.runAsRoot("cmd package unsuspend --user 0 $qPkg 2>/dev/null", 8000)
+            val r5 = ShellUtils.runAsRoot("pm unsuspend $qPkg 2>/dev/null", 8000)
+            val r6 = ShellUtils.runAsRoot("cmd package install-existing $qPkg 2>/dev/null", 10000)
+            val succeeded = r1.isSuccess || r2.isSuccess || r3.isSuccess || r4.isSuccess || r5.isSuccess || r6.isSuccess
+            if (succeeded) {
+                ShellUtils.runAsRoot("am unfreeze $qPkg 2>/dev/null", 5000)
+                UadDebloatDatabase.removeUndo(this, pkg)
+            }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                Toast.makeText(this, "$name restored & enabled", Toast.LENGTH_SHORT).show()
+                val msg = if (succeeded) "$name restored & enabled" else "Failed to restore $name"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 loadData()
             }
         }
@@ -388,14 +417,30 @@ class BloatwareActivity : AppCompatActivity() {
             .setPositiveButton("DEBLOAT ALL") { _, _ ->
                 pbLoading.visibility = View.VISIBLE
                 thread {
-                    val batchCmd = candidates.joinToString("; ") { "pm disable-user --user 0 ${it.packageName}" }
-                    ShellUtils.runAsRoot(batchCmd, 25000)
+                    var okCount = 0
+                    var failCount = 0
                     for (item in candidates) {
-                        UadDebloatDatabase.recordDebloated(this@BloatwareActivity, item.packageName, item.appName)
+                        if (!ShellUtils.isValidPackageName(item.packageName)) {
+                            failCount++
+                            continue
+                        }
+                        val qPkg = ShellUtils.shellQuote(item.packageName)
+                        val res = ShellUtils.runAsRoot("pm disable-user --user 0 $qPkg", 10000)
+                        if (res.isSuccess) {
+                            UadDebloatDatabase.recordDebloated(this@BloatwareActivity, item.packageName, item.appName)
+                            okCount++
+                        } else {
+                            failCount++
+                        }
                     }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this@BloatwareActivity, "🎉 Successfully debloated ${candidates.size} apps!", Toast.LENGTH_LONG).show()
+                        val msg = if (failCount == 0) {
+                            "🎉 Successfully debloated $okCount apps!"
+                        } else {
+                            "Debloated $okCount apps ($failCount failed)"
+                        }
+                        Toast.makeText(this@BloatwareActivity, msg, Toast.LENGTH_LONG).show()
                         loadData()
                     }
                 }
@@ -417,16 +462,30 @@ class BloatwareActivity : AppCompatActivity() {
             .setPositiveButton("RESTORE ALL") { _, _ ->
                 pbLoading.visibility = View.VISIBLE
                 thread {
-                    val batchRestoreCmd = toRestore.joinToString("; ") {
-                        "pm default-state --user 0 ${it.packageName} 2>/dev/null; pm unhide ${it.packageName} 2>/dev/null; pm enable ${it.packageName} 2>/dev/null; cmd package unsuspend --user 0 ${it.packageName} 2>/dev/null; cmd package install-existing ${it.packageName} 2>/dev/null; am unfreeze ${it.packageName} 2>/dev/null"
-                    }
-                    val res = ShellUtils.runAsRoot(batchRestoreCmd, 60000)
-                    if (res.exitCode == 0) {
-                        UadDebloatDatabase.clearAllUndo(this@BloatwareActivity)
+                    var okCount = 0
+                    var failCount = 0
+                    for (item in toRestore) {
+                        if (!ShellUtils.isValidPackageName(item.packageName)) {
+                            failCount++
+                            continue
+                        }
+                        val qPkg = ShellUtils.shellQuote(item.packageName)
+                        val r1 = ShellUtils.runAsRoot("pm default-state --user 0 $qPkg 2>/dev/null", 8000)
+                        val r2 = ShellUtils.runAsRoot("pm unhide $qPkg 2>/dev/null", 8000)
+                        val r3 = ShellUtils.runAsRoot("pm enable $qPkg 2>/dev/null", 8000)
+                        val r4 = ShellUtils.runAsRoot("cmd package unsuspend --user 0 $qPkg 2>/dev/null", 8000)
+                        val r5 = ShellUtils.runAsRoot("cmd package install-existing $qPkg 2>/dev/null", 10000)
+                        if (r1.isSuccess || r2.isSuccess || r3.isSuccess || r4.isSuccess || r5.isSuccess) {
+                            ShellUtils.runAsRoot("am unfreeze $qPkg 2>/dev/null", 5000)
+                            UadDebloatDatabase.removeUndo(this@BloatwareActivity, item.packageName)
+                            okCount++
+                        } else {
+                            failCount++
+                        }
                     }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
-                        val msg = if (res.exitCode == 0) "Restored ${toRestore.size} apps!" else "Batch restore completed with some warnings"
+                        val msg = if (failCount == 0) "Restored $okCount apps!" else "Restored $okCount apps ($failCount failed)"
                         Toast.makeText(this@BloatwareActivity, msg, Toast.LENGTH_SHORT).show()
                         loadData()
                     }
@@ -473,18 +532,26 @@ class BloatwareActivity : AppCompatActivity() {
                 holder.tvDesc.visibility = View.GONE
             }
 
-            // Async/Cached icon loading
-            val cachedIcon = AppCacheManager.iconCache[item.packageName]
+            // Async/Cached icon loading using bounded executor and ViewHolder tag guard
+            val pkg = item.packageName
+            holder.ivIcon.tag = pkg
+            val cachedIcon = AppCacheManager.iconCache.get(pkg)
             if (cachedIcon != null) {
                 holder.ivIcon.setImageDrawable(cachedIcon)
             } else {
                 holder.ivIcon.setImageResource(android.R.drawable.sym_def_app_icon)
-                thread {
-                    try {
-                        val icon = pm.getApplicationIcon(item.packageName)
-                        AppCacheManager.iconCache[item.packageName] = icon
-                        holder.ivIcon.post { holder.ivIcon.setImageDrawable(icon) }
-                    } catch (e: Exception) {}
+                if (!iconExecutor.isShutdown) {
+                    iconExecutor.execute {
+                        try {
+                            val icon = pm.getApplicationIcon(pkg)
+                            AppCacheManager.iconCache.put(pkg, icon)
+                            holder.ivIcon.post {
+                                if (!isFinishing && !isDestroyed && holder.ivIcon.tag == pkg) {
+                                    holder.ivIcon.setImageDrawable(icon)
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
                 }
             }
 

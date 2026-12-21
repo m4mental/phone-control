@@ -28,20 +28,47 @@ class AppUninstallReceiver : BroadcastReceiver() {
         val isReplacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
         if (isReplacing) return
         if (action != Intent.ACTION_PACKAGE_FULLY_REMOVED && action != Intent.ACTION_PACKAGE_REMOVED) return
+        if (action == Intent.ACTION_PACKAGE_REMOVED && !intent.getBooleanExtra(Intent.EXTRA_DATA_REMOVED, false)) return
 
         val pkgName = intent.data?.schemeSpecificPart ?: return
-        if (pkgName.isBlank() || pkgName == context.packageName) return
+        if (!ShellUtils.isValidPackageName(pkgName) || pkgName == context.packageName) return
 
-        // Always purge uninstalled package from all internal managers & widgets
+        val extraUser = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_USER, android.os.UserHandle::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<android.os.UserHandle>(Intent.EXTRA_USER)
+        }
+        val userId = when {
+            intent.hasExtra("android.intent.extra.user_handle") -> intent.getIntExtra("android.intent.extra.user_handle", 0)
+            extraUser != null -> Regex("""UserHandle\{(\d+)\}""").find(extraUser.toString())?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            else -> 0
+        }
+        val stillInstalledForUser0 = try {
+            context.packageManager.getApplicationInfo(pkgName, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        val isUser0FullyRemoved = (userId == 0 && !stillInstalledForUser0)
+
+        // Always prune uninstalled package from freezer & widgets; prune User 0 configs only when User 0 removed it
         try {
             FreezerManager.pruneUninstalledPackages(context)
             FreezerWidgetProvider.updateAllWidgets(context)
             SpecialFreezerWidgetProvider.updateAllWidgets(context)
-            PerAppManager.removeConfig(context, pkgName)
-            GameTurboManager.removeGame(context, pkgName)
-            FirewallManager.pruneUninstalledPackage(context, pkgName)
+            if (isUser0FullyRemoved) {
+                PerAppManager.removeConfig(context, pkgName)
+                GameTurboManager.removeGame(context, pkgName)
+                FirewallManager.pruneUninstalledPackage(context, pkgName)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error pruning uninstalled package $pkgName: ${e.message}")
+        }
+
+        if (!isUser0FullyRemoved) {
+            Log.d(TAG, "📦 Package removed for user $userId ($pkgName); skipping User 0 residue cleanup.")
+            return
         }
 
         val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
@@ -51,17 +78,23 @@ class AppUninstallReceiver : BroadcastReceiver() {
             return
         }
 
+        val pendingResult = goAsync()
+        val appContext = context.applicationContext
         thread {
             try {
                 Log.d(TAG, "🔍 App uninstalled: $pkgName. Checking for residual ghost folders...")
-                val obbPath = "/sdcard/Android/obb/$pkgName"
-                val dataPath = "/sdcard/Android/data/$pkgName"
+                val candidatePaths = listOf(
+                    Pair("/sdcard/Android/obb", "/sdcard/Android/obb/$pkgName"),
+                    Pair("/sdcard/Android/data", "/sdcard/Android/data/$pkgName")
+                )
 
                 var totalFreedBytes = 0L
                 val pathsToClean = mutableListOf<String>()
 
-                for (path in listOf(obbPath, dataPath)) {
-                    val checkRes = ShellUtils.runAsRoot("if [ -d '$path' ]; then du -sb '$path' 2>/dev/null | cut -f1; fi")
+                for ((baseDir, path) in candidatePaths) {
+                    if (!ShellUtils.isPathContained(path, baseDir)) continue
+                    val qPath = ShellUtils.shellQuote(path)
+                    val checkRes = ShellUtils.runAsRoot("if [ -d $qPath ]; then du -sb $qPath 2>/dev/null | cut -f1; fi", 10000L)
                     val bytes = checkRes.output.trim().toLongOrNull() ?: 0L
                     if (bytes > 0) {
                         totalFreedBytes += bytes
@@ -74,17 +107,20 @@ class AppUninstallReceiver : BroadcastReceiver() {
                     Log.d(TAG, "🧹 Found ${pathsToClean.size} leftover ghost folders ($sizeReadable) for $pkgName. Cleaning...")
 
                     for (p in pathsToClean) {
-                        ShellUtils.runAsRoot("rm -rf '$p'")
+                        val qPath = ShellUtils.shellQuote(p)
+                        ShellUtils.runAsRoot("rm -rf $qPath", 30000L)
                     }
-                    ShellUtils.runAsRoot("sync")
+                    ShellUtils.runAsRoot("sync", 10000L)
 
                     Log.d(TAG, "✅ Cleaned $sizeReadable ghost residue for uninstalled app: $pkgName")
-                    showCleanedNotification(context, pkgName, sizeReadable)
+                    showCleanedNotification(appContext, pkgName, sizeReadable)
                 } else {
                     Log.d(TAG, "✨ No residual folders found for $pkgName.")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error checking/cleaning residue for $pkgName: ${e.message}")
+            } finally {
+                pendingResult.finish()
             }
         }
     }

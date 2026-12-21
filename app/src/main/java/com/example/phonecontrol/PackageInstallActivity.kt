@@ -54,6 +54,15 @@ class PackageInstallActivity : AppCompatActivity() {
     private var batchFailureCount = 0
     private var selectedTargetUserId = "0"
 
+    // Last install options preserved across conflict retry / notification re-entry
+    private var lastSelectedSplits: Set<String>? = null
+    private var lastAutoGrantPermissions: Boolean = false
+    private var lastEnableDexOpt: Boolean = true
+    private var lastBypassRestrictedSettings: Boolean = true
+    private var lastDontKillApp: Boolean = false
+    private var lastTargetUserId: String = "0"
+    private var lastInstallerSource: String? = "com.android.vending"
+
     companion object {
         private const val CHANNEL_ID_INSTALLER = "package_installer_channel"
         private const val NOTIFICATION_ID_PROGRESS = 2001
@@ -101,10 +110,6 @@ class PackageInstallActivity : AppCompatActivity() {
             return
         }
 
-        try {
-            android.os.StrictMode.setVmPolicy(android.os.StrictMode.VmPolicy.Builder().build())
-        } catch (_: Exception) {}
-
         val uris = extractUrisFromIntent(intent)
         if (uris.isEmpty()) {
             Toast.makeText(this, "No package URI received", Toast.LENGTH_SHORT).show()
@@ -147,7 +152,16 @@ class PackageInstallActivity : AppCompatActivity() {
             val insp = currentInspection
             val uri = currentUri
             if (res != null && insp != null && uri != null) {
-                showConflictForceDialog(uri, currentFileName, insp, res, null)
+                showConflictForceDialog(
+                    uri, currentFileName, insp, res, null,
+                    selectedSplits = lastSelectedSplits,
+                    autoGrantPermissions = lastAutoGrantPermissions,
+                    enableDexOpt = lastEnableDexOpt,
+                    bypassRestrictedSettings = lastBypassRestrictedSettings,
+                    dontKillApp = lastDontKillApp,
+                    targetUserId = lastTargetUserId,
+                    installerSource = lastInstallerSource
+                )
                 return
             }
         }
@@ -163,6 +177,7 @@ class PackageInstallActivity : AppCompatActivity() {
         currentUri = firstUri
         currentFileName = resolveFileName(firstUri)
         try {
+            installSheetDialog?.setOnDismissListener(null)
             installSheetDialog?.dismiss()
         } catch (_: Exception) {}
         showInitialInspectionSheet(firstUri, currentFileName)
@@ -635,6 +650,13 @@ class PackageInstallActivity : AppCompatActivity() {
                     .setNegativeButton("Cancel", null)
                     .show()
             } else if (inspection.isSignatureMismatch) {
+                lastSelectedSplits = selectedSplits
+                lastAutoGrantPermissions = autoGrant
+                lastEnableDexOpt = dexOpt
+                lastBypassRestrictedSettings = bypassRestricted
+                lastDontKillApp = dontKill
+                lastTargetUserId = targetUser
+                lastInstallerSource = installerSource
                 val conflictRes = PackageInstallerManager.InstallResult(
                     success = false,
                     message = "Signature conflict detected between installed version and incoming APK",
@@ -644,7 +666,16 @@ class PackageInstallActivity : AppCompatActivity() {
                     rawOutput = "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Signatures do not match",
                     isSignatureConflict = true
                 )
-                showConflictForceDialog(uri, fileName, inspection, conflictRes, installSheetDialog)
+                showConflictForceDialog(
+                    uri, fileName, inspection, conflictRes, installSheetDialog,
+                    selectedSplits = selectedSplits,
+                    autoGrantPermissions = autoGrant,
+                    enableDexOpt = dexOpt,
+                    bypassRestrictedSettings = bypassRestricted,
+                    dontKillApp = dontKill,
+                    targetUserId = targetUser,
+                    installerSource = installerSource
+                )
             } else {
                 btnInstall.isEnabled = false
                 btnInstall.text = "⚡ Installing with Root..."
@@ -693,6 +724,7 @@ class PackageInstallActivity : AppCompatActivity() {
                 fileName = fileName
             ) { progressText, progressPercent ->
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     pbProgress?.progress = progressPercent
                     tvProgressPercent?.text = "$progressPercent%"
                     tvProgressText?.text = progressText
@@ -875,6 +907,13 @@ class PackageInstallActivity : AppCompatActivity() {
         val btnRunInBackground = dialogView.findViewById<View>(R.id.btnRunInBackground)
 
         currentInspection = inspection
+        lastSelectedSplits = selectedSplits
+        lastAutoGrantPermissions = autoGrantPermissions
+        lastEnableDexOpt = enableDexOpt
+        lastBypassRestrictedSettings = bypassRestrictedSettings
+        lastDontKillApp = dontKillApp
+        lastTargetUserId = targetUserId
+        lastInstallerSource = installerSource
         layoutProgress?.visibility = View.VISIBLE
         btnInstall.isEnabled = false
         btnCancel.isEnabled = false
@@ -910,21 +949,24 @@ class PackageInstallActivity : AppCompatActivity() {
                 installerSource = installerSource
             ) { progressText, progressPercent ->
                 runOnUiThread {
+                    if (isBackgroundInstall) {
+                        updateProgressNotification(currentAppName, progressText, progressPercent)
+                    }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     pbProgress?.progress = progressPercent
                     tvProgressPercent?.text = "$progressPercent%"
                     tvProgressText?.text = progressText
                     tvInstallType.text = progressText
-                    if (isBackgroundInstall) {
-                        updateProgressNotification(currentAppName, progressText, progressPercent)
-                    }
                 }
             }
 
             runOnUiThread {
                 isInstalling = false
+                if (!isBackgroundInstall && (isFinishing || isDestroyed)) return@runOnUiThread
                 val currentDialog = installSheetDialog
 
                 if (!result.success && result.isBackupFailed) {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     androidx.appcompat.app.AlertDialog.Builder(this@PackageInstallActivity)
                         .setTitle("⚠️ " + (result.failureTitle ?: "Data Backup Failed"))
                         .setMessage("${result.failureExplanation}\n\nDo you want to continue with a clean install (all existing app data will be lost), or cancel?")
@@ -965,6 +1007,7 @@ class PackageInstallActivity : AppCompatActivity() {
                                 val nextInsp = PackageInstallerManager.inspectApk(this@PackageInstallActivity, nextUri, nextFileName)
                                     ?: PackageInstallerManager.createFallbackInspection(nextFileName)
                                 runOnUiThread {
+                                    if (isFinishing || isDestroyed) return@runOnUiThread
                                     executeInstallation(
                                         dialogView, nextUri, nextFileName, nextInsp,
                                         forceReinstall = false, autoBackup = true,
@@ -975,7 +1018,10 @@ class PackageInstallActivity : AppCompatActivity() {
                                 }
                             }
                         } else {
-                            try { currentDialog?.dismiss() } catch (_: Exception) {}
+                            try {
+                                currentDialog?.setOnDismissListener(null)
+                                currentDialog?.dismiss()
+                            } catch (_: Exception) {}
                             showInitialInspectionSheet(nextUri, nextFileName)
                         }
                         return@runOnUiThread
@@ -1010,7 +1056,18 @@ class PackageInstallActivity : AppCompatActivity() {
                         isBackgroundInstall = false
                         pendingConflictResult = result
                         bringInstallerToFront()
-                        showConflictForceDialog(uri, fileName, inspection, result, null)
+                        if (!isFinishing && !isDestroyed) {
+                            showConflictForceDialog(
+                                uri, fileName, inspection, result, null,
+                                selectedSplits = selectedSplits,
+                                autoGrantPermissions = autoGrantPermissions,
+                                enableDexOpt = enableDexOpt,
+                                bypassRestrictedSettings = bypassRestrictedSettings,
+                                dontKillApp = dontKillApp,
+                                targetUserId = targetUserId,
+                                installerSource = installerSource
+                            )
+                        }
                     }
                 } else {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1018,7 +1075,16 @@ class PackageInstallActivity : AppCompatActivity() {
                     if (result.success) {
                         showPostInstallDialog(result.installedPackage ?: inspection.packageName, result.backupPath, fileName, currentDialog)
                     } else {
-                        showConflictForceDialog(uri, fileName, inspection, result, currentDialog)
+                        showConflictForceDialog(
+                            uri, fileName, inspection, result, currentDialog,
+                            selectedSplits = selectedSplits,
+                            autoGrantPermissions = autoGrantPermissions,
+                            enableDexOpt = enableDexOpt,
+                            bypassRestrictedSettings = bypassRestrictedSettings,
+                            dontKillApp = dontKillApp,
+                            targetUserId = targetUserId,
+                            installerSource = installerSource
+                        )
                     }
                 }
             }
@@ -1030,7 +1096,14 @@ class PackageInstallActivity : AppCompatActivity() {
         fileName: String,
         inspection: PackageInstallerManager.ApkInspection,
         result: PackageInstallerManager.InstallResult,
-        existingDialog: BottomSheetDialog? = null
+        existingDialog: BottomSheetDialog? = null,
+        selectedSplits: Set<String>? = null,
+        autoGrantPermissions: Boolean = false,
+        enableDexOpt: Boolean = true,
+        bypassRestrictedSettings: Boolean = true,
+        dontKillApp: Boolean = false,
+        targetUserId: String = "0",
+        installerSource: String? = "com.android.vending"
     ) {
         if (isFinishing || isDestroyed) return
 
@@ -1147,17 +1220,25 @@ class PackageInstallActivity : AppCompatActivity() {
 
             thread {
                 val forceResult = PackageInstallerManager.installPackage(
-                    this,
-                    uri,
-                    fileName,
+                    context = this,
+                    uri = uri,
+                    fileName = fileName,
                     forceReinstall = true,
-                    autoBackup = shouldBackup
+                    autoBackup = shouldBackup,
+                    selectedSplits = selectedSplits,
+                    autoGrantPermissions = autoGrantPermissions,
+                    enableDexOpt = enableDexOpt,
+                    bypassRestrictedSettings = bypassRestrictedSettings,
+                    dontKillApp = dontKillApp,
+                    targetUserId = targetUserId,
+                    installerSource = installerSource
                 ) { progressText, progressPercent ->
                     runOnUiThread {
-                        btnProceed.text = progressText
                         if (isBackgroundInstall) {
                             updateProgressNotification(currentAppName, progressText, progressPercent)
                         }
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        btnProceed.text = progressText
                     }
                 }
 
@@ -1178,7 +1259,18 @@ class PackageInstallActivity : AppCompatActivity() {
                             isBackgroundInstall = false
                             pendingConflictResult = forceResult
                             bringInstallerToFront()
-                            showConflictForceDialog(uri, fileName, inspection, forceResult, null)
+                            if (!isFinishing && !isDestroyed) {
+                                showConflictForceDialog(
+                                    uri, fileName, inspection, forceResult, null,
+                                    selectedSplits = selectedSplits,
+                                    autoGrantPermissions = autoGrantPermissions,
+                                    enableDexOpt = enableDexOpt,
+                                    bypassRestrictedSettings = bypassRestrictedSettings,
+                                    dontKillApp = dontKillApp,
+                                    targetUserId = targetUserId,
+                                    installerSource = installerSource
+                                )
+                            }
                         }
                     } else {
                         if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1204,7 +1296,16 @@ class PackageInstallActivity : AppCompatActivity() {
                         if (forceResult.success) {
                             showPostInstallDialog(forceResult.installedPackage ?: inspection.packageName, forceResult.backupPath, fileName, dialog)
                         } else {
-                            showConflictForceDialog(uri, fileName, inspection, forceResult, dialog)
+                            showConflictForceDialog(
+                                uri, fileName, inspection, forceResult, dialog,
+                                selectedSplits = selectedSplits,
+                                autoGrantPermissions = autoGrantPermissions,
+                                enableDexOpt = enableDexOpt,
+                                bypassRestrictedSettings = bypassRestrictedSettings,
+                                dontKillApp = dontKillApp,
+                                targetUserId = targetUserId,
+                                installerSource = installerSource
+                            )
                         }
                     }
                 }
@@ -1285,6 +1386,7 @@ class PackageInstallActivity : AppCompatActivity() {
                 thread {
                     val restored = PackageInstallerManager.restoreAppData(this, pkg, backupPath)
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         if (restored) {
                             Toast.makeText(this, "✅ App data restored successfully!", Toast.LENGTH_LONG).show()
                             btnRestore.text = "✅ Data Restored"
@@ -1357,13 +1459,15 @@ class PackageInstallActivity : AppCompatActivity() {
     }
 
     private fun launchAppSafely(pkg: String) {
+        if (!ShellUtils.isValidPackageName(pkg)) return
         try {
-            val amResult = ShellUtils.runAsRoot("cmd package resolve-activity --brief $pkg", 5000)
+            val qPkg = ShellUtils.shellQuote(pkg)
+            val amResult = ShellUtils.runAsRoot("cmd package resolve-activity --brief $qPkg", 5000)
             val activityLine = amResult.output.lines().find { it.contains("/") && !it.contains("priority=") }?.trim()
             if (!activityLine.isNullOrBlank()) {
-                ShellUtils.runAsRoot("am start --user 0 -n $activityLine")
+                ShellUtils.runAsRoot("am start --user 0 -n ${ShellUtils.shellQuote(activityLine)}")
             } else {
-                ShellUtils.runAsRoot("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --user 0 $pkg")
+                ShellUtils.runAsRoot("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --user 0 $qPkg")
             }
         } catch (_: Exception) {}
     }
@@ -1461,7 +1565,8 @@ class PackageInstallActivity : AppCompatActivity() {
             } else {
                 val reopenIntent = Intent(this, PackageInstallActivity::class.java).apply {
                     data = currentUri
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra("extra_from_conflict", true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 val pendingIntent = PendingIntent.getActivity(
                     this,

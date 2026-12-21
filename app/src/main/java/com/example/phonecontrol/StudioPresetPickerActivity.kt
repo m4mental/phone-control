@@ -123,8 +123,8 @@ class StudioPresetPickerActivity : AppCompatActivity() {
     }
 
     private fun handleDirectLaunchTiles(): Boolean {
-        val targetComponent = getTargetComponent()
-        val className = targetComponent?.className ?: ""
+        val targetComponent = getTargetComponent() ?: return false
+        val className = targetComponent.className
 
         when (className) {
             QuickFreezeTileService::class.java.name -> {
@@ -158,12 +158,16 @@ class StudioPresetPickerActivity : AppCompatActivity() {
     }
 
     private fun getTargetComponent(): ComponentName? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (intent?.action != "android.service.quicksettings.action.QS_TILE_PREFERENCES") {
+            return null
+        }
+        val component = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_COMPONENT_NAME, ComponentName::class.java)
         } else {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(Intent.EXTRA_COMPONENT_NAME)
         } ?: (intent.getStringExtra(Intent.EXTRA_COMPONENT_NAME)?.let { ComponentName.unflattenFromString(it) })
+        return component?.takeIf { it.packageName == packageName }
     }
 
     private fun initViews() {
@@ -341,12 +345,20 @@ class StudioPresetPickerActivity : AppCompatActivity() {
 
         thread {
             if (modeKey == "rbAutomatic") {
-                startService(Intent(this, AutoTweakService::class.java))
-            } else {
-                val stopAiIntent = Intent(this, AutoTweakService::class.java).apply {
-                    action = AutoTweakService.ACTION_STOP_AI_TICKER
+                try {
+                    startService(Intent(this, AutoTweakService::class.java))
+                } catch (e: Exception) {
+                    android.util.Log.w("StudioPresetPicker", "Failed to start AutoTweakService: ${e.message}")
                 }
-                startService(stopAiIntent)
+            } else {
+                try {
+                    val stopAiIntent = Intent(this, AutoTweakService::class.java).apply {
+                        action = AutoTweakService.ACTION_STOP_AI_TICKER
+                    }
+                    startService(stopAiIntent)
+                } catch (e: Exception) {
+                    android.util.Log.w("StudioPresetPicker", "Failed to stop AI ticker: ${e.message}")
+                }
 
                 prefs.edit().remove("active_ai_label").apply()
                 val displayMode = when (modeKey) {

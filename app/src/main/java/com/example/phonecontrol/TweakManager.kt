@@ -2,6 +2,7 @@ package com.example.phonecontrol
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -13,6 +14,7 @@ object TweakManager {
 
     private val wakeupBoostHandler = Handler(Looper.getMainLooper())
     private var wakeupBoostRunnable: Runnable? = null
+    private var appSwitchBoostRunnable: Runnable? = null
 
     /**
      * Centralized function to apply all tweaks for a given mode.
@@ -49,13 +51,13 @@ object TweakManager {
             }
             // AI Engine Granular Profiles (Tuned for Fluid 120Hz & High Battery Efficiency)
             "AI_Sleeping" -> {
-                setClusterParking(false)
+                setClusterParking(true)
                 applyScreenOffSleep()
             }
             "AI_EcoActive", "AI_Eco650" -> {
                 // Eco 650M: Pure Base Floor (650MHz Little, 400MHz Big Sleep, 650M touch boost)
                 currentMode = "AI_Eco650"
-                setClusterParking(false)
+                setClusterParking(true)
                 applyGpuTuning("power")
                 applyCpuTuning("power")
                 applyIoOptimization("power")
@@ -66,7 +68,7 @@ object TweakManager {
             "AI_Eco850" -> {
                 // Eco 850M: Moderate Fluid (650M-850M Little, 400M Big Sleep, 850M touch boost)
                 currentMode = "AI_Eco850"
-                setClusterParking(false)
+                setClusterParking(true)
                 applyGpuTuning("power")
                 applyCpuTuning("power")
                 applyIoOptimization("power")
@@ -77,7 +79,7 @@ object TweakManager {
             "AI_Eco950" -> {
                 // Eco 950M: Burst Stage (650M-950M Little, 400M Big Sleep, 950M touch boost)
                 currentMode = "AI_Eco950"
-                setClusterParking(false)
+                setClusterParking(true)
                 applyGpuTuning("power")
                 applyCpuTuning("power")
                 applyIoOptimization("power")
@@ -87,7 +89,7 @@ object TweakManager {
             }
             "AI_VideoCall" -> {
                 // WhatsApp / Social Video Call & VOIP: Stage 1 Locked 950MHz Little Cores, Big Cores Sleep
-                setClusterParking(false)
+                setClusterParking(true)
                 applyGpuTuning("power")
                 applyCpuTuning("power")
                 applyIoOptimization("power")
@@ -98,7 +100,7 @@ object TweakManager {
             "AI_Daily" -> {
                 // Daily Fluent: 4-Stage Progressive Ladder (650M - 2.0GHz Little, 1.4GHz Touch Burst)
                 applyBalance()
-                setClusterParking(false, deep = true) 
+                setClusterParking(true, deep = false) 
                 applyCpuTuning("balance")
                 applyInputBoost(true, aggressive = false)
                 applyAsymmetricCpuFreqTuning("balance")
@@ -232,8 +234,17 @@ object TweakManager {
             commands.add("sysctl -w net.core.default_qdisc=fq 2>/dev/null")
         }
         if (dnsVal.isNotEmpty()) {
-            commands.add("setprop net.dns1 $dnsVal")
-            commands.add("setprop net.dns2 8.8.4.4")
+            val trimmedDns = dnsVal.trim()
+            val isIpv4 = trimmedDns.split('.').let { parts ->
+                parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+            }
+            val isIpv6 = trimmedDns.contains(':') && Regex("^[0-9A-Fa-f:]+$").matches(trimmedDns)
+            if (isIpv4 || isIpv6 || ShellUtils.isValidHostname(trimmedDns)) {
+                commands.add("setprop net.dns1 ${ShellUtils.shellQuote(trimmedDns)}")
+                commands.add("setprop net.dns2 8.8.4.4")
+            } else {
+                Log.w("TweakManager", "Ignoring invalid DNS value in applyNetworkTweaks")
+            }
         }
         ShellUtils.runCommandsAsRoot(commands)
     }
@@ -260,7 +271,7 @@ object TweakManager {
     }
 
     fun applyBalance() {
-        setClusterParking(false, deep = true) // Ensure all 8 cores are online
+        setClusterParking(true, deep = false) // Park cores 6-7 from top-app since they run at 400MHz
         for (i in 0..7) {
             ShellUtils.fastCmd("echo schedutil > /sys/devices/system/cpu/cpufreq/policy$i/scaling_governor 2>/dev/null")
         }
@@ -291,7 +302,7 @@ object TweakManager {
     private var lastStreamingTargetFreq: Int = 0
 
     fun applyStreaming() {
-        setClusterParking(false)
+        setClusterParking(true)
         applyGpuTuning("power")
         applyEntropyTuning(true)
         applyInputBoost(true, aggressive = false)
@@ -342,6 +353,12 @@ object TweakManager {
         val bMin = if (bigMin > 0) bigMin else 400000
         val bMax = if (bigMax > 0 && bigMax >= bMin) bigMax else 2800000
         val gov = if (governor.isNotBlank()) governor else "schedutil"
+
+        if (bMax <= 400000) {
+            ShellUtils.fastCmd("chmod 666 /dev/cpuset/top-app/cpus /dev/cpuset/foreground/cpus 2>/dev/null; echo 0-5 > /dev/cpuset/top-app/cpus 2>/dev/null; echo 0-5 > /dev/cpuset/foreground/cpus 2>/dev/null")
+        } else {
+            ShellUtils.fastCmd("chmod 666 /dev/cpuset/top-app/cpus /dev/cpuset/foreground/cpus 2>/dev/null; echo 0-7 > /dev/cpuset/top-app/cpus 2>/dev/null; echo 0-7 > /dev/cpuset/foreground/cpus 2>/dev/null")
+        }
 
         val script = """
             chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq 2>/dev/null
@@ -422,7 +439,7 @@ object TweakManager {
             10 -> {
                 // S1 Option B: 650MHz Base Idle -> Scales to 850MHz Max (Extreme Eco)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 650000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 850000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -447,7 +464,7 @@ object TweakManager {
             11 -> {
                 // S1 Option C: 650 MHz Strict Lock (Ultra Super Eco)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 650000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 650000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -471,7 +488,7 @@ object TweakManager {
             12 -> {
                 // S1 Option D: 550 MHz (Deep Eco)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 480000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 550000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -495,7 +512,7 @@ object TweakManager {
             13 -> {
                 // S1 Option E: 480 MHz (Hardware Absolute Minimum Floor)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 480000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 480000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -519,7 +536,7 @@ object TweakManager {
             2 -> {
                 // Force Stage 2: 6 Little Cores 650M - 2.0GHz, 2 Big Cores 400MHz Sleeping
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 650000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 2000000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -542,8 +559,9 @@ object TweakManager {
             }
             3 -> {
                 // Force Stage 3: 6 Little Cores 2.0GHz, 2 Big Cores 1.5GHz
+                setClusterParking(false)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     for c in 0 1 2 3 4 5; do
                         echo 650000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_min_freq 2>/dev/null
                         echo 2000000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
@@ -566,8 +584,9 @@ object TweakManager {
             }
             4 -> {
                 // Force Stage 4: All 8 Cores Full Turbo Unleashed (2.0GHz Little + 2.8GHz Big Cores)
+                setClusterParking(false)
                 val script = """
-                    ${'$'}unlockPerms
+                    $unlockPerms
                     echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null
                     echo performance > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
                     echo 2000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
@@ -601,36 +620,41 @@ object TweakManager {
      * keeping permissions open (chmod 666) so dynamic 650 <-> 950 EAS scaling continues seamlessly.
      */
     fun triggerAppSwitchBoost() {
-        if (isVideoCallBoostActive || currentMode == "Streaming" || AutoTweakService.isPerAppActive) return
+        if (isVideoCallBoostActive || currentMode == "Streaming" || currentMode == "AI_Sleeping" ||
+            ThermalManager.isCooldownActive || isPostBootTurboActive || AutoTweakService.isPerAppActive) return
         val isBatteryEco = currentMode == "AI_Eco650" || currentMode == "AI_Eco850" || currentMode == "AI_Eco950" || currentMode == "AI_EcoActive"
         if (isBatteryEco) {
             // In Battery Eco focus: do not inject arbitrary spikes on app-switch; stay strictly at active mode cap
             return
         }
-        val isEcoOrS1 = manualStageOverride == 1 || manualStageOverride == 10 || manualStageOverride == 11 || 
-                        manualStageOverride == 12 || manualStageOverride == 13 || 
-                        currentMode == "Power Saver"
+        val expectedMode = currentMode
+        val expectedStage = manualStageOverride
+        val isEcoOrS1 = expectedStage == 1 || expectedStage == 10 || expectedStage == 11 ||
+                        expectedStage == 12 || expectedStage == 13 ||
+                        expectedMode == "Power Saver"
         val spikeFreq = if (isEcoOrS1) "950000" else "1400000"
         val baseFreq = when {
-            manualStageOverride == 13 -> "480000"
-            manualStageOverride == 12 -> "550000"
-            manualStageOverride == 10 -> "850000"
+            expectedStage == 13 -> "480000"
+            expectedStage == 12 -> "550000"
+            expectedStage == 10 -> "850000"
             isEcoOrS1 -> "650000"
             else -> "2000000"
         }
 
-        kotlin.concurrent.thread {
-            try {
-                ShellUtils.fastCmd("chmod 666 /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; echo $spikeFreq > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null")
-                Thread.sleep(250)
-                if (currentMode == "Streaming") {
-                    applyStreaming()
-                    return@thread
-                }
-                if (isVideoCallBoostActive || AutoTweakService.isPerAppActive) return@thread
-                ShellUtils.fastCmd("echo $baseFreq > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null")
-            } catch (e: Exception) {}
+        appSwitchBoostRunnable?.let { wakeupBoostHandler.removeCallbacks(it) }
+        ShellUtils.fastCmd("chmod 666 /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; echo $spikeFreq > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null")
+
+        val resetRunnable = Runnable {
+            appSwitchBoostRunnable = null
+            if (currentMode == "AI_Sleeping" || ThermalManager.isCooldownActive || isPostBootTurboActive ||
+                isVideoCallBoostActive || AutoTweakService.isPerAppActive ||
+                currentMode != expectedMode || manualStageOverride != expectedStage) {
+                return@Runnable
+            }
+            ShellUtils.fastCmd("echo $baseFreq > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null; chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null")
         }
+        appSwitchBoostRunnable = resetRunnable
+        wakeupBoostHandler.postDelayed(resetRunnable, 250L)
     }
 
     @Volatile var isVideoCallBoostActive = false
@@ -643,6 +667,7 @@ object TweakManager {
      */
     fun applyVideoCallEcoLock() {
         isVideoCallBoostActive = true
+        setClusterParking(true)
         val script = """
             chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq 2>/dev/null
             chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq 2>/dev/null
@@ -666,7 +691,7 @@ object TweakManager {
             echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
             echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
             echo 1000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null
-            echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/up_rate_limit_us 2>/dev/null
+            echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 2>/dev/null
             chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null
         """.trimIndent()
         ShellUtils.fastCmd(script)
@@ -678,6 +703,15 @@ object TweakManager {
      */
     fun restorePreVideoCallState(context: Context) {
         isVideoCallBoostActive = false
+        if (ThermalManager.isCooldownActive || isPostBootTurboActive) return
+        if (AutoTweakService.isPerAppActive) {
+            try {
+                context.startService(Intent(context, AutoTweakService::class.java).apply {
+                    action = "com.example.phonecontrol.ACTION_REAPPLY_AI"
+                })
+            } catch (_: Exception) {}
+            return
+        }
         val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
         val manualStage = prefs.getInt("manual_stage_override", 0)
         if (manualStage != 0) {
@@ -722,7 +756,8 @@ object TweakManager {
 
         when (mode) {
             "power" -> {
-                // Power Saver / Eco: Pure 650MHz Base Floor (Ice Cold Idle & UI Navigation, Big Cores Sleeping)
+                // Power Saver / Eco: Pure 650MHz Base Floor (Ice Cold Idle & UI Navigation, Big Cores Sleeping at 400MHz)
+                setClusterParking(true)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -741,17 +776,19 @@ object TweakManager {
                     done
                     echo 650000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
                     echo 650000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
+                    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
                     echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
                     echo 1000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null
-                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/up_rate_limit_us 2>/dev/null
+                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 2>/dev/null
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null
                 """.trimIndent()
                 ShellUtils.fastCmd(script)
             }
             "eco850" -> {
                 // Eco 850: 6 Little Cores 650MHz - 850MHz Dynamic, 2 Big Cores Sleeping at 400MHz
+                setClusterParking(true)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -770,6 +807,7 @@ object TweakManager {
                     done
                     echo 650000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
                     echo 850000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
+                    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
                     echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
@@ -779,6 +817,7 @@ object TweakManager {
             }
             "eco950" -> {
                 // Eco 950: 6 Little Cores 650MHz - 950MHz Dynamic, 2 Big Cores Sleeping at 400MHz
+                setClusterParking(true)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -797,6 +836,7 @@ object TweakManager {
                     done
                     echo 650000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
                     echo 950000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
+                    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
                     echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
@@ -806,10 +846,9 @@ object TweakManager {
             }
             "streaming", "stream" -> {
                 // Streaming Mode (Media Eco Dynamic Profile):
-                // - 6 Little Cores: Dynamic 650MHz (Idle floor) to 1200MHz (Turbo ceiling) via schedutil.
-                //   When idle in Recents or reading: drops to 650MHz.
-                //   Under video decode or UI interaction: dynamically spikes across 950MHz -> 1100MHz -> 1200MHz!
-                // - 2 Big Cores: Deeply sleeping at 400MHz powersave (zero phone heating).
+                // - 6 Little Cores: Dynamic 650MHz to 1200MHz via schedutil.
+                // - 2 Big Cores: Deeply sleeping at 400MHz powersave.
+                setClusterParking(true)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -833,13 +872,14 @@ object TweakManager {
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
                     echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
                     echo 1000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null
-                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/up_rate_limit_us 2>/dev/null
+                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 2>/dev/null
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null
                 """.trimIndent()
                 ShellUtils.fastCmd(script)
             }
             "balance" -> {
                 // Stage 2 Pure 6-Core Fluid: 6 Little Cores 650MHz - 2.0GHz, 2 Big Cores LOCKED at 400MHz Sleep!
+                setClusterParking(true)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -858,17 +898,19 @@ object TweakManager {
                     done
                     echo 650000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
                     echo 2000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
+                    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null
                     echo powersave > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null
                     echo 1000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null
-                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/up_rate_limit_us 2>/dev/null
+                    echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 2>/dev/null
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null
                 """.trimIndent()
                 ShellUtils.fastCmd(script)
             }
             "boost" -> {
                 // Stage 3 Dual-Cluster Balanced Compute: 6 Little Cores 2.0GHz, 2 Big Cores 1.5GHz
+                setClusterParking(false)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for c in 0 1 2 3 4 5; do
@@ -892,24 +934,24 @@ object TweakManager {
                     echo 400000 > /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2>/dev/null
                     echo 1500000 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
                     echo 1000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null
-                    echo 15000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/up_rate_limit_us 2>/dev/null
+                    echo 15000 > /sys/devices/system/cpu/cpufreq/policy6/schedutil/rate_limit_us 2>/dev/null
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* 2>/dev/null
                 """.trimIndent()
                 ShellUtils.fastCmd(script)
             }
             "perf" -> {
                 // Stage 4 Extreme Full Turbo (Gaming & Benchmarks):
+                setClusterParking(false)
                 val script = """
                     chmod 666 /sys/devices/system/cpu/cpufreq/policy*/scaling_* /sys/devices/system/cpu/cpu*/cpufreq/scaling_* 2>/dev/null
                     for p in /sys/devices/system/cpu/cpufreq/policy*; do
-                        if [ -f "${'$'}p/scaling_available_frequencies" ]; then
-                            max_f=$(awk '{print ${'$'}1}' "${'$'}p/scaling_available_frequencies" 2>/dev/null)
-                            [ -n "${'$'}max_f" ] && echo "${'$'}max_f" > "${'$'}p/scaling_max_freq" 2>/dev/null
-                        fi
+                        max_f=$(cat "${'$'}p/cpuinfo_max_freq" 2>/dev/null)
+                        [ -n "${'$'}max_f" ] && echo "${'$'}max_f" > "${'$'}p/scaling_max_freq" 2>/dev/null
                         echo performance > "${'$'}p/scaling_governor" 2>/dev/null
                     done
                     for c in 0 1 2 3 4 5 6 7; do
-                        echo 2800000 > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
+                        max_f=$(cat /sys/devices/system/cpu/cpu${'$'}c/cpufreq/cpuinfo_max_freq 2>/dev/null)
+                        [ -n "${'$'}max_f" ] && echo "${'$'}max_f" > /sys/devices/system/cpu/cpu${'$'}c/cpufreq/scaling_max_freq 2>/dev/null
                     done
                     echo 60 > /proc/sys/kernel/sched_upmigrate 2>/dev/null
                 """.trimIndent()
@@ -925,6 +967,10 @@ object TweakManager {
         wakeupBoostRunnable?.let {
             wakeupBoostHandler.removeCallbacks(it)
             wakeupBoostRunnable = null
+        }
+        appSwitchBoostRunnable?.let {
+            wakeupBoostHandler.removeCallbacks(it)
+            appSwitchBoostRunnable = null
         }
 
         val script = """
@@ -998,20 +1044,42 @@ object TweakManager {
     fun applyGpuTuning(mode: String) {
         when (mode) {
             "perf" -> {
-                // Force GPU to stay at high frequencies
-                ShellUtils.fastCmd("echo 1 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null")
-                ShellUtils.fastCmd("echo performance > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null")
-                ShellUtils.fastCmd("echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null")
-                // MTK Specific
-                ShellUtils.fastCmd("echo 1 > /proc/gpufreq/gpufreq_var_dump 2>/dev/null")
+                ShellUtils.fastCmd(
+                    "if [ -d /sys/module/ged/parameters ]; then " +
+                    "echo 1 > /sys/module/ged/parameters/boost_gpu_enable 2>/dev/null; " +
+                    "echo 1 > /sys/module/ged/parameters/ged_boost_enable 2>/dev/null; " +
+                    "echo 1 > /sys/module/ged/parameters/ged_smart_boost 2>/dev/null; " +
+                    "else " +
+                    "[ -e /sys/kernel/gpu/gpu_max_clock ] && echo 1 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null; " +
+                    "[ -e /sys/class/kgsl/kgsl-3d0/devfreq/governor ] && echo performance > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null; " +
+                    "[ -e /sys/class/kgsl/kgsl-3d0/bus_split ] && echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null; " +
+                    "fi"
+                )
             }
             "power" -> {
-                // Dynamic On-Demand GPU (Allows smooth 120Hz/60Hz frame rendering, sits at idle when static)
-                ShellUtils.fastCmd("echo 0 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null")
-                ShellUtils.fastCmd("echo simple_ondemand > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null")
+                ShellUtils.fastCmd(
+                    "if [ -d /sys/module/ged/parameters ]; then " +
+                    "echo 0 > /sys/module/ged/parameters/boost_gpu_enable 2>/dev/null; " +
+                    "echo 0 > /sys/module/ged/parameters/ged_boost_enable 2>/dev/null; " +
+                    "echo 0 > /sys/module/ged/parameters/ged_smart_boost 2>/dev/null; " +
+                    "echo 1 > /sys/module/ged/parameters/gpu_dvfs_enable 2>/dev/null; " +
+                    "else " +
+                    "[ -e /sys/kernel/gpu/gpu_max_clock ] && echo 0 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null; " +
+                    "[ -e /sys/class/kgsl/kgsl-3d0/devfreq/governor ] && echo simple_ondemand > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null; " +
+                    "fi"
+                )
             }
             else -> {
-                ShellUtils.fastCmd("echo simple_ondemand > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null")
+                ShellUtils.fastCmd(
+                    "if [ -d /sys/module/ged/parameters ]; then " +
+                    "echo 0 > /sys/module/ged/parameters/boost_gpu_enable 2>/dev/null; " +
+                    "echo 0 > /sys/module/ged/parameters/ged_boost_enable 2>/dev/null; " +
+                    "echo 1 > /sys/module/ged/parameters/ged_smart_boost 2>/dev/null; " +
+                    "echo 1 > /sys/module/ged/parameters/gpu_dvfs_enable 2>/dev/null; " +
+                    "else " +
+                    "[ -e /sys/class/kgsl/kgsl-3d0/devfreq/governor ] && echo simple_ondemand > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null; " +
+                    "fi"
+                )
             }
         }
     }
@@ -1182,14 +1250,21 @@ object TweakManager {
      */
     fun getLocationMode(context: Context): Int {
         return try {
-            android.provider.Settings.Secure.getInt(context.contentResolver, android.provider.Settings.Secure.LOCATION_MODE, 0)
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+            if (lm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (lm.isLocationEnabled) 3 else 0
+            } else {
+                @Suppress("DEPRECATION")
+                android.provider.Settings.Secure.getInt(context.contentResolver, android.provider.Settings.Secure.LOCATION_MODE, 0)
+            }
         } catch (e: Exception) {
             0
         }
     }
 
     fun setLocationMode(mode: Int) {
-        ShellUtils.fastCmd("settings put secure location_mode $mode")
+        val enabled = mode != 0
+        ShellUtils.fastCmd("cmd location set-location-enabled $enabled 2>/dev/null || settings put secure location_mode $mode")
     }
 
     fun setLocationEnabled(enabled: Boolean) {
@@ -1242,24 +1317,85 @@ object TweakManager {
             tokens.getOrNull(2)?.toLongOrNull() ?: 0L
         }
         val beforeBytes = parseMemUsed()
-        ShellUtils.fastCmd("echo 1 > /sys/block/zram0/compact 2>/dev/null")
+        ShellUtils.runAsRoot("echo 1 > /sys/block/zram0/compact 2>/dev/null")
         val afterBytes = parseMemUsed()
         val freed = if (beforeBytes > afterBytes) beforeBytes - afterBytes else 0L
         Log.d("TweakManager", "🧹 ZRAM Compaction: Before=${beforeBytes / 1024}KB, After=${afterBytes / 1024}KB, Reclaimed=${freed / 1024}KB")
         return freed
     }
 
-    fun applyZramAlgorithm(algorithm: String): Boolean {
-        val target = when (algorithm.lowercase()) {
-            "zstd" -> "zstd"
-            "lzo-rle" -> "lzo-rle"
-            "lzo" -> "lzo"
-            else -> "lz4"
+    private fun resolveZramAlg(algorithm: String): String = when (algorithm.lowercase()) {
+        "zstd" -> "zstd"
+        "lzo-rle" -> "lzo-rle"
+        "lzo" -> "lzo"
+        else -> "lz4"
+    }
+
+    private fun reconfigureZram(targetSize: String?, targetAlgorithm: String?): Boolean {
+        val currentSize = ShellUtils.runAsRoot("cat /sys/block/zram0/disksize 2>/dev/null").output.trim()
+        val currentAlg = ShellUtils.runAsRoot("cat /sys/block/zram0/comp_algorithm 2>/dev/null").output.trim()
+        val desiredSize = targetSize ?: currentSize
+        val needResize = desiredSize.isNotBlank() && currentSize != desiredSize
+        val needAlg = targetAlgorithm != null && !currentAlg.contains("[$targetAlgorithm]")
+
+        if (!needResize && !needAlg) {
+            return targetAlgorithm == null || currentAlg.contains("[$targetAlgorithm]")
         }
-        ShellUtils.fastCmd("echo $target > /sys/block/zram0/comp_algorithm 2>/dev/null")
-        val active = ShellUtils.runAsRoot("cat /sys/block/zram0/comp_algorithm 2>/dev/null").output.trim()
-        Log.d("TweakManager", "⚡ ZRAM Comp Algorithm set to: $target, Kernel active: $active")
-        return active.contains("[$target]")
+
+        val usedBytes = ShellUtils.runAsRoot("cat /sys/block/zram0/mem_used_total 2>/dev/null").output.trim().toLongOrNull() ?: 0L
+        if (usedBytes >= 300 * 1024 * 1024) {
+            Log.w("TweakManager", "⚠️ ZRAM has ${usedBytes / 1024 / 1024}MB active swap in use. Skipping live swapoff to avoid system freeze.")
+            return false
+        }
+
+        val swapOffRes = ShellUtils.runAsRoot("if grep -q '/dev/block/zram0' /proc/swaps 2>/dev/null; then swapoff /dev/block/zram0; fi")
+        if (!swapOffRes.isSuccess) {
+            Log.e("TweakManager", "ZRAM swapoff failed (${swapOffRes.exitCode}): ${swapOffRes.output}")
+            return false
+        }
+
+        val resetRes = ShellUtils.runAsRoot("echo 1 > /sys/block/zram0/reset")
+        if (!resetRes.isSuccess) {
+            Log.e("TweakManager", "ZRAM reset failed (${resetRes.exitCode}): ${resetRes.output}")
+        }
+
+        var algOk = true
+        if (needAlg && targetAlgorithm != null) {
+            val algRes = ShellUtils.runAsRoot("echo $targetAlgorithm > /sys/block/zram0/comp_algorithm")
+            if (!algRes.isSuccess) {
+                Log.w("TweakManager", "ZRAM comp_algorithm '$targetAlgorithm' failed (${algRes.exitCode}): ${algRes.output}")
+                algOk = false
+            }
+        }
+
+        if (desiredSize.isNotBlank() && desiredSize != "0") {
+            val sizeRes = ShellUtils.runAsRoot("echo $desiredSize > /sys/block/zram0/disksize")
+            if (!sizeRes.isSuccess) {
+                Log.e("TweakManager", "ZRAM disksize $desiredSize failed (${sizeRes.exitCode}): ${sizeRes.output}")
+                return false
+            }
+            val mkswapRes = ShellUtils.runAsRoot("mkswap /dev/block/zram0")
+            if (!mkswapRes.isSuccess) {
+                Log.e("TweakManager", "ZRAM mkswap failed (${mkswapRes.exitCode}): ${mkswapRes.output}")
+                return false
+            }
+            val swaponRes = ShellUtils.runAsRoot("swapon /dev/block/zram0")
+            if (!swaponRes.isSuccess) {
+                Log.e("TweakManager", "ZRAM swapon failed (${swaponRes.exitCode}): ${swaponRes.output}")
+                return false
+            }
+        }
+
+        if (targetAlgorithm != null) {
+            val active = ShellUtils.runAsRoot("cat /sys/block/zram0/comp_algorithm 2>/dev/null").output.trim()
+            Log.d("TweakManager", "⚡ ZRAM Comp Algorithm requested: $targetAlgorithm, Kernel active: $active")
+            return algOk && active.contains("[$targetAlgorithm]")
+        }
+        return true
+    }
+
+    fun applyZramAlgorithm(algorithm: String): Boolean {
+        return reconfigureZram(targetSize = null, targetAlgorithm = resolveZramAlg(algorithm))
     }
 
     fun applyRamSettings(zramKey: String, profileKey: String, algorithm: String = "lz4") {
@@ -1271,10 +1407,7 @@ object TweakManager {
             else -> "4294967296"
         }
 
-        // 1. Apply ZRAM Compression Engine (LZ4 vs ZSTD)
-        applyZramAlgorithm(algorithm)
-
-        // 2. Apply Kernel VM Profiles via centralized method
+        // 1. Apply Kernel VM Profiles via centralized method
         applyLmkTuning(profileKey)
         
         when (profileKey) {
@@ -1295,25 +1428,11 @@ object TweakManager {
             }
         }
 
-        // 3. Compact ZRAM memory blocks to defragment and free unused memory
+        // 2. Compact ZRAM memory blocks synchronously to defragment before swapoff/reconfigure
         compactZram()
 
-        // 4. Apply ZRAM Resize with safety guard against active swap freeze
-        val currentSize = ShellUtils.runAsRoot("cat /sys/block/zram0/disksize 2>/dev/null").output.trim()
-        if (currentSize.isNotBlank() && currentSize != size) {
-            val usedBytes = ShellUtils.runAsRoot("cat /sys/block/zram0/mem_used_total 2>/dev/null").output.trim().toLongOrNull() ?: 0L
-            if (usedBytes < 300 * 1024 * 1024) {
-                ShellUtils.runAsRoot("swapoff /dev/block/zram0")
-                if (size != "0") {
-                    ShellUtils.runAsRoot("echo 1 > /sys/block/zram0/reset")
-                    ShellUtils.runAsRoot("echo $size > /sys/block/zram0/disksize")
-                    ShellUtils.runAsRoot("mkswap /dev/block/zram0")
-                    ShellUtils.runAsRoot("swapon /dev/block/zram0")
-                }
-            } else {
-                Log.w("TweakManager", "⚠️ ZRAM has ${usedBytes / 1024 / 1024}MB active swap in use. Skipping live swapoff to avoid system freeze.")
-            }
-        }
+        // 3. Reconfigure algorithm and size atomically (swapoff -> reset -> comp_algorithm -> disksize -> mkswap -> swapon)
+        reconfigureZram(targetSize = size, targetAlgorithm = resolveZramAlg(algorithm))
     }
 
     fun applyNetworkSettings(dnsKey: String, tcpEnabled: Boolean, lowLatencyEnabled: Boolean) {
@@ -1361,18 +1480,19 @@ object TweakManager {
      * 6. Network Prioritization (Packet Guard)
      */
     fun setNetworkPriority(context: android.content.Context, packageName: String, enabled: Boolean) {
+        if (!ShellUtils.isValidPackageName(packageName)) return
         val prefs = context.getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("network_priority_enabled", false)) return
+        if (enabled && !prefs.getBoolean("network_priority_enabled", false)) return
 
         try {
             val uid = context.packageManager.getApplicationInfo(packageName, 0).uid
+            if (uid <= 0) return
             if (enabled) {
-                // Mark packets from this UID for high priority
-                ShellUtils.fastCmd("iptables -t mangle -A OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1")
-                ShellUtils.fastCmd("iptables -t mangle -A OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay")
+                // Check before append so duplicate mangle rules do not accumulate
+                ShellUtils.fastCmd("iptables -w 2 -t mangle -C OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1 2>/dev/null || iptables -w 2 -t mangle -A OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1")
+                ShellUtils.fastCmd("iptables -w 2 -t mangle -C OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay 2>/dev/null || iptables -w 2 -t mangle -A OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay")
             } else {
-                ShellUtils.fastCmd("iptables -t mangle -D OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1 2>/dev/null")
-                ShellUtils.fastCmd("iptables -t mangle -D OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay 2>/dev/null")
+                ShellUtils.fastCmd("while iptables -w 2 -t mangle -D OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1 2>/dev/null; do :; done; while iptables -w 2 -t mangle -D OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done")
             }
         } catch (e: Exception) {}
     }
@@ -1415,9 +1535,15 @@ object TweakManager {
     fun setClusterParking(parkBigCores: Boolean, deep: Boolean = false) {
         // Dimensity 7200 Pro EAS architecture:
         // Always ensure all 8 cores are online to prevent CPU starvation and system freezes.
-        // In power-saving, schedutil governor drops idle cores to 400MHz / hardware C-states safely.
         for (i in 0..7) {
             ShellUtils.fastCmd("echo 1 > /sys/devices/system/cpu/cpu$i/online 2>/dev/null")
+        }
+        if (parkBigCores) {
+            // Android 17 / EEVDF compatibility:
+            // Isolate Big cores (6-7) from UI threads so 400MHz powersave never starves top-app rendering!
+            ShellUtils.fastCmd("chmod 666 /dev/cpuset/top-app/cpus /dev/cpuset/foreground/cpus 2>/dev/null; echo 0-5 > /dev/cpuset/top-app/cpus 2>/dev/null; echo 0-5 > /dev/cpuset/foreground/cpus 2>/dev/null")
+        } else {
+            ShellUtils.fastCmd("chmod 666 /dev/cpuset/top-app/cpus /dev/cpuset/foreground/cpus 2>/dev/null; echo 0-7 > /dev/cpuset/top-app/cpus 2>/dev/null; echo 0-7 > /dev/cpuset/foreground/cpus 2>/dev/null")
         }
     }
 
@@ -1477,8 +1603,8 @@ object TweakManager {
             val burst = (pps * 1.5).toInt().coerceAtLeast(20)
 
             cmds.add("iptables -w 2 -N $chain 2>/dev/null; ip6tables -w 2 -N $chain 2>/dev/null")
-            cmds.add("iptables -w 2 -A $chain -m limit --limit $pps/sec --limit-burst $burst -j ACCEPT")
-            cmds.add("ip6tables -w 2 -A $chain -m limit --limit $pps/sec --limit-burst $burst -j ACCEPT")
+            cmds.add("iptables -w 2 -A $chain -m limit --limit $pps/sec --limit-burst $burst -j RETURN")
+            cmds.add("ip6tables -w 2 -A $chain -m limit --limit $pps/sec --limit-burst $burst -j RETURN")
             cmds.add("iptables -w 2 -A $chain -j DROP; ip6tables -w 2 -A $chain -j DROP")
             cmds.add("iptables -w 2 -I OUTPUT 1 -m owner --uid-owner $uid -j $chain")
             cmds.add("ip6tables -w 2 -I OUTPUT 1 -m owner --uid-owner $uid -j $chain")

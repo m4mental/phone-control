@@ -19,9 +19,10 @@ class FreezerLaunchReceiver : BroadcastReceiver() {
             ?: intent.getStringExtra("package_name")
             ?: return
 
-        // 1. Validate package name format without repairing input
-        if (!ShellUtils.isValidPackageName(packageName)) {
-            Log.w(TAG, "Rejected launch request: invalid package name format '$packageName'")
+        // 1. Parse package key and validate package name / userId without repairing input
+        val (pkg, userId) = FreezerManager.parsePackageKey(packageName)
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0) {
+            Log.w(TAG, "Rejected launch request: invalid package key format '$packageName'")
             return
         }
 
@@ -40,12 +41,17 @@ class FreezerLaunchReceiver : BroadcastReceiver() {
         // Register app open IMMEDIATELY on the receiver thread with 0ms delay!
         FreezerManager.registerAppOpen(context, packageName)
 
+        val pendingResult = goAsync()
+        val appContext = context.applicationContext
         kotlin.concurrent.thread {
-            FreezerManager.launchApp(context, packageName)
-            Handler(Looper.getMainLooper()).postDelayed({
-                FreezerWidgetProvider.updateAllWidgets(context)
-                SpecialFreezerWidgetProvider.updateAllWidgets(context)
-            }, 1000)
+            try {
+                FreezerManager.launchApp(appContext, packageName)
+                try { Thread.sleep(1000) } catch (_: InterruptedException) {}
+                FreezerWidgetProvider.updateAllWidgets(appContext)
+                SpecialFreezerWidgetProvider.updateAllWidgets(appContext)
+            } finally {
+                pendingResult.finish()
+            }
         }
     }
 

@@ -51,10 +51,10 @@ object RootNetManager {
         val qApkPath = ShellUtils.shellQuote(apkPath)
 
         val curlCmd = if (mode == "get") {
-            "curl -s -f -L --proto =https --connect-timeout $timeoutSec -H \"User-Agent: PhoneControl-Root\" -H \"Accept: application/vnd.github.v3+json\" $qUrl"
+            "curl -s -f -L --proto =https --proto-redir =https --connect-timeout $timeoutSec -m $timeoutSec -H \"User-Agent: PhoneControl-Root\" -H \"Accept: application/vnd.github.v3+json\" $qUrl"
         } else {
             val qTarget = ShellUtils.shellQuote(targetFile!!.absolutePath)
-            "curl -s -f -L --proto =https --connect-timeout 10 -m $timeoutSec -o $qTarget -H \"User-Agent: PhoneControl-Root\" $qUrl"
+            "curl -s -f -L --proto =https --proto-redir =https --connect-timeout 10 -m $timeoutSec -o $qTarget -H \"User-Agent: PhoneControl-Root\" $qUrl && echo OK_DOWNLOAD"
         }
 
         val appProcessCmd = if (mode == "get") {
@@ -65,11 +65,11 @@ object RootNetManager {
         }
 
         return """
-            if command -v curl >/dev/null 2>&1; then
-                $curlCmd
-            else
+            if [ -x /system/bin/app_process ]; then
                 export CLASSPATH=$qApkPath
                 $appProcessCmd
+            else
+                $curlCmd
             fi
         """.trimIndent()
     }
@@ -86,7 +86,7 @@ object RootNetManager {
         val apkPath = context.applicationInfo.sourceDir
         val script = buildNetScript(apkPath, "get", url, timeoutSec = timeoutSec)
 
-        val res = ShellUtils.runAsRoot(script, (timeoutSec + 6) * 1000L)
+        val res = ShellUtils.runAsRootUntruncated(script, (timeoutSec + 6) * 1000L)
         val output = res.output.trim()
 
         if (output.startsWith("ERR:")) {
@@ -124,36 +124,48 @@ object RootNetManager {
         val tempFile = File(destination.parentFile, "${destination.name}.tmp_${System.currentTimeMillis()}")
         val script = buildNetScript(apkPath, "download", url, tempFile, timeoutSec)
 
-        val res = ShellUtils.runAsRoot(script, (timeoutSec + 10) * 1000L)
+        val res = ShellUtils.runAsRootUntruncated(script, (timeoutSec + 10) * 1000L)
 
         val qTemp = ShellUtils.shellQuote(tempFile.absolutePath)
         val qDest = ShellUtils.shellQuote(destination.absolutePath)
 
-        // Require zero exit status
-        if (res.exitCode != 0 || !tempFile.exists()) {
-            ShellUtils.runAsRoot("rm -f $qTemp", 5000)
+        // Require zero exit status and explicit OK_DOWNLOAD marker
+        if (res.exitCode != 0 || !res.output.contains("OK_DOWNLOAD")) {
+            ShellUtils.runAsRootUntruncated("rm -f $qTemp", 5000)
             val err = if (res.output.contains("ERR:")) res.output.substringAfter("ERR:").trim() else "Download failed with exit code ${res.exitCode}"
             return Pair(false, err)
         }
 
-        val actualSize = tempFile.length()
+        // Verify temp file size via root stat -c %s
+        val statRes = ShellUtils.runAsRootUntruncated("stat -c %s $qTemp", 5000)
+        val actualSize = statRes.output.trim().toLongOrNull() ?: -1L
+        if (statRes.exitCode != 0 || actualSize < 0L) {
+            ShellUtils.runAsRootUntruncated("rm -f $qTemp", 5000)
+            return Pair(false, "Downloaded temporary file is missing or unreadable")
+        }
 
         // When supplied by the release API, require an exact asset-size match
         if (expectedSizeBytes != null && expectedSizeBytes > 0L) {
             if (actualSize != expectedSizeBytes) {
-                ShellUtils.runAsRoot("rm -f $qTemp", 5000)
+                ShellUtils.runAsRootUntruncated("rm -f $qTemp", 5000)
                 return Pair(false, "Asset size mismatch: expected $expectedSizeBytes bytes, but received $actualSize bytes")
             }
         } else if (actualSize <= 0L) {
-            ShellUtils.runAsRoot("rm -f $qTemp", 5000)
+            ShellUtils.runAsRootUntruncated("rm -f $qTemp", 5000)
             return Pair(false, "Downloaded file is empty (0 bytes)")
         }
 
         // Set minimum installer-required mode (644 instead of 666) and rename only after success
-        val finalizeRes = ShellUtils.runAsRoot("chmod 644 $qTemp && mv -f $qTemp $qDest", 10000)
-        if (finalizeRes.exitCode != 0 || !destination.exists()) {
-            ShellUtils.runAsRoot("rm -f $qTemp", 5000)
+        val finalizeRes = ShellUtils.runAsRootUntruncated("chmod 644 $qTemp && mv -f $qTemp $qDest", 10000)
+        if (finalizeRes.exitCode != 0) {
+            ShellUtils.runAsRootUntruncated("rm -f $qTemp", 5000)
             return Pair(false, "Failed to finalize downloaded package (exit code ${finalizeRes.exitCode})")
+        }
+
+        val destStat = ShellUtils.runAsRootUntruncated("stat -c %s $qDest", 5000)
+        val destSize = destStat.output.trim().toLongOrNull() ?: -1L
+        if (destStat.exitCode != 0 || destSize != actualSize) {
+            return Pair(false, "Failed to verify finalized downloaded package")
         }
 
         return Pair(true, "")

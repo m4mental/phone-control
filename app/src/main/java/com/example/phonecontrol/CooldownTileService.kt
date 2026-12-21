@@ -88,18 +88,13 @@ class CooldownTileService : TileService() {
             }
             tile.updateTile()
 
-            ThermalManager.startEmergencyCooldown(this) {
-                // Revert Tile
-                tile.state = Tile.STATE_INACTIVE
-                tile.label = "Emergency Cooldown"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Tap to Cool (120s)"
-                }
-                tile.updateTile()
-                Toast.makeText(this, "Cooldown Finished", Toast.LENGTH_SHORT).show()
+            val appCtx = applicationContext
+            ThermalManager.startEmergencyCooldown(appCtx) {
+                updateTile(appCtx)
+                Toast.makeText(appCtx, "Cooldown Finished", Toast.LENGTH_SHORT).show()
             }
 
-            Toast.makeText(this, "Emergency Cooldown Activated!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(appCtx, "Emergency Cooldown Activated!", Toast.LENGTH_SHORT).show()
         }
     }
 }

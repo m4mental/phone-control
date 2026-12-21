@@ -61,59 +61,88 @@ object RecentTasksManager {
         }
 
         return try {
-            val output = ShellUtils.fastCmdResult(
-                "dumpsys activity recents | grep -v 'mHiddenTasks' | grep -m 50 -E 'Recent #[0-9]+:|realActivity=|baseActivity=|topActivity=|cmp=|I=|Task\\{' 2>/dev/null",
-                1500
-            )
-            if (output.isBlank()) {
-                return if (now - lastQueryTimestamp < 5000) lastKnownRecents else emptySet()
+            val res = ShellUtils.runAsRootUntruncated("dumpsys activity recents 2>/dev/null", 2500)
+            val output = res.output
+            if (res.exitCode != 0 || output.isBlank() || output.startsWith("ERROR:")) {
+                return lastKnownRecents
             }
 
             val pkgs = mutableSetOf<String>()
             val taskRegex = Regex("""Task\{[^}]*(?:A=(\d+):|I=)([a-zA-Z0-9_.]+)""")
             val affinityRegex = Regex("""A=(\d+):([a-zA-Z0-9_.]+)""")
+            val userIdRegex = Regex("""\b(?:userId|U)=(\d+)\b""")
+            val effectiveUidRegex = Regex("""\beffectiveUid=u(\d+)a\d+""")
             val activityRegex = Regex("""(?:realActivity=|baseActivity=|topActivity=|cmp=|pkg=)\{?([a-zA-Z0-9_.]+)[/}\s]""")
+            val recentHeaderRegex = Regex("""^\*?\s*Recent #\d+:""")
+
+            var inHiddenTasks = false
+            var hiddenIndent = 0
+            var currentTaskUserId = 0
+            val currentTaskPkgs = mutableSetOf<String>()
+
+            fun flushCurrentTask() {
+                for (p in currentTaskPkgs) {
+                    if (p.isNotBlank() && !isIgnoredSystemPackage(p)) {
+                        pkgs.add(if (currentTaskUserId != 0) "$p:$currentTaskUserId" else p)
+                    }
+                }
+                currentTaskPkgs.clear()
+                currentTaskUserId = 0
+            }
 
             for (line in output.lineSequence()) {
-                if (line.contains("mHiddenTasks")) continue
-                val mAffinity = affinityRegex.find(line)
+                val indent = line.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+
+                if (trimmed.startsWith("mHiddenTasks")) {
+                    flushCurrentTask()
+                    inHiddenTasks = true
+                    hiddenIndent = indent
+                    continue
+                }
+                if (inHiddenTasks) {
+                    if (indent <= hiddenIndent && !trimmed.startsWith("Task{") && !trimmed.startsWith("* Task{")) {
+                        inHiddenTasks = false
+                    } else {
+                        continue
+                    }
+                }
+
+                if (recentHeaderRegex.containsMatchIn(trimmed)) {
+                    flushCurrentTask()
+                }
+
+                val mAffinity = affinityRegex.find(trimmed)
                 if (mAffinity != null) {
                     val uid = mAffinity.groupValues[1].toIntOrNull()
                     val p = mAffinity.groupValues[2].trim()
-                    if (p.isNotBlank() && !isIgnoredSystemPackage(p)) {
-                        val uId = if (uid != null) uid / 100000 else 0
-                        if (uId != 0) {
-                            pkgs.add("$p:$uId")
-                        } else {
-                            pkgs.add(p)
-                        }
-                    }
-                    continue
+                    if (uid != null) currentTaskUserId = uid / 100000
+                    if (p.isNotBlank()) currentTaskPkgs.add(p)
                 }
 
-                val mTask = taskRegex.find(line)
+                userIdRegex.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                    currentTaskUserId = it
+                }
+                effectiveUidRegex.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                    currentTaskUserId = it
+                }
+
+                val mTask = taskRegex.find(trimmed)
                 if (mTask != null) {
                     val uid = mTask.groupValues[1].toIntOrNull()
                     val p = mTask.groupValues[2].trim()
-                    if (p.isNotBlank() && !isIgnoredSystemPackage(p)) {
-                        val uId = if (uid != null) uid / 100000 else 0
-                        if (uId != 0) {
-                            pkgs.add("$p:$uId")
-                        } else {
-                            pkgs.add(p)
-                        }
-                    }
-                    continue
+                    if (uid != null) currentTaskUserId = uid / 100000
+                    if (p.isNotBlank()) currentTaskPkgs.add(p)
                 }
 
-                val mAct = activityRegex.find(line)
+                val mAct = activityRegex.find(trimmed)
                 if (mAct != null) {
                     val p = mAct.groupValues[1].trim()
-                    if (p.isNotBlank() && !isIgnoredSystemPackage(p)) {
-                        pkgs.add(p)
-                    }
+                    if (p.isNotBlank()) currentTaskPkgs.add(p)
                 }
             }
+            flushCurrentTask()
 
             lastKnownRecents = pkgs
             lastQueryTimestamp = now
@@ -154,7 +183,7 @@ object RecentTasksManager {
     fun hasActiveForegroundTask(packageName: String, maxCacheAgeMs: Long = 800L): Boolean {
         if (packageName.isBlank()) return false
         val (pkg, userId) = FreezerManager.parsePackageKey(packageName)
-        if (pkg.isBlank() || isIgnoredSystemPackage(pkg)) return false
+        if (!ShellUtils.isValidPackageName(pkg) || userId < 0 || isIgnoredSystemPackage(pkg)) return false
 
         val now = System.currentTimeMillis()
         val cached = activeForegroundTaskCache[packageName]
@@ -163,38 +192,40 @@ object RecentTasksManager {
         }
 
         return try {
-            val userCheck = if (userId != 0) {
-                """
-                uid_min=${userId * 100000}
-                uid_max=${(userId + 1) * 100000}
-                p_uid=${'$'}(grep -m 1 "^Uid:" /proc/${'$'}p/status 2>/dev/null | awk '{print ${'$'}2}')
-                if [ -z "${'$'}p_uid" ] || [ "${'$'}p_uid" -lt "${'$'}uid_min" ] || [ "${'$'}p_uid" -ge "${'$'}uid_max" ]; then
-                    continue
-                fi
-                """.trimIndent()
-            } else ""
+            val uidMin = userId * 100000
+            val uidMax = (userId + 1) * 100000
+            val qPkg = ShellUtils.shellQuote(pkg)
+            val escapedPkg = ShellUtils.shellQuote(pkg.replace(".", "\\."))
 
             val script = """
                 active=0
-                pids=${'$'}(pgrep -f "^$pkg" 2>/dev/null || pidof "$pkg" 2>/dev/null)
-                for p in ${'$'}pids; do
-                    $userCheck
+                matched_uids=""
+                for p in ${'$'}(pidof $qPkg 2>/dev/null); do
+                    p_uid=${'$'}(awk '/^Uid:/ {print ${'$'}2; exit}' /proc/${'$'}p/status 2>/dev/null)
+                    if [ -z "${'$'}p_uid" ] || [ "${'$'}p_uid" -lt $uidMin ] || [ "${'$'}p_uid" -ge $uidMax ]; then
+                        continue
+                    fi
+                    case " ${'$'}matched_uids " in *" ${'$'}p_uid "*) ;; *) matched_uids="${'$'}matched_uids ${'$'}p_uid" ;; esac
                     adj=${'$'}(cat /proc/${'$'}p/oom_score_adj 2>/dev/null)
                     if [ -n "${'$'}adj" ] && [ "${'$'}adj" -le 250 ]; then
                         active=1
                         break
                     fi
                 done
-                if [ "${'$'}active" -eq 0 ] && [ -n "${'$'}pids" ]; then
-                    wl=${'$'}(dumpsys power 2>/dev/null | grep -E "PARTIAL_WAKE_LOCK.*$pkg" | head -n 1)
-                    if [ -n "${'$'}wl" ]; then
-                        active=1
-                    fi
+                if [ "${'$'}active" -eq 0 ] && [ -n "${'$'}matched_uids" ]; then
+                    wl_dump=${'$'}(dumpsys power 2>/dev/null | grep 'PARTIAL_WAKE_LOCK')
+                    for u in ${'$'}matched_uids; do
+                        if echo "${'$'}wl_dump" | grep -E "(uid=${'$'}u([^0-9]|$)|WorkSource\{[^}]*[^0-9]${'$'}u([^0-9]|$))" | grep -Eq "(^|[^A-Za-z0-9_.])$escapedPkg([^A-Za-z0-9_.]|$)"; then
+                            active=1
+                            break
+                        fi
+                    done
                 fi
                 echo "${'$'}active"
             """.trimIndent()
 
             val result = ShellUtils.fastCmdResult(script, 1500).trim()
+            if (result.startsWith("ERROR:")) return false
             val isActive = (result == "1")
             activeForegroundTaskCache[packageName] = Pair(now, isActive)
             isActive
@@ -229,6 +260,9 @@ object RecentTasksManager {
             !FreezerManager.isRecentlyLaunched(pkg, 30000L)
         }.toSet()
 
+        val activeAudio = FreezerManager.getActivePlayingAudioPackages(context)
+        val userWhitelist = MultitaskingManager.getUserWhitelist(context)
+
         if (dismissedPackages.isNotEmpty()) {
             Log.d(TAG, "🗑️ Swiped away / Dismissed from Recents: $dismissedPackages")
             val frozenApps = FreezerManager.getFrozenApps(context)
@@ -240,9 +274,14 @@ object RecentTasksManager {
                 FreezerManager.removeActiveSession(pkg)
 
                 if (allConfigured.contains(pkg)) {
-                    val isAudio = FreezerManager.getActivePlayingAudioPackages(context).contains(pkg)
-                    val isSafe = MultitaskingManager.getUserWhitelist(context).contains(pkg) ||
-                                 MultitaskingManager.protectedApps.contains(pkg)
+                    val (realPkg, userId) = FreezerManager.parsePackageKey(pkg)
+                    val isAudio = activeAudio.contains(realPkg)
+                    val isSafe = if (userId == 0) {
+                        userWhitelist.contains(pkg) || userWhitelist.contains(realPkg) ||
+                            MultitaskingManager.protectedApps.contains(pkg) || MultitaskingManager.protectedApps.contains(realPkg)
+                    } else {
+                        userWhitelist.contains(pkg) || MultitaskingManager.protectedApps.contains(pkg)
+                    }
                     val isSpecial = specialApps.contains(pkg)
                     val isFgsImmune = FreezerManager.isFgsImmunityEnabled(context, pkg)
                     val isDownloading = if (!isSpecial && isFgsImmune) hasActiveForegroundTask(pkg) else false
@@ -271,9 +310,14 @@ object RecentTasksManager {
             }
 
             if (!currentRecents.contains(pkg) && pkg != currentForeground && !FreezerManager.isAppCurrentlyVisible(pkg)) {
-                val isAudio = FreezerManager.getActivePlayingAudioPackages(context).contains(pkg)
-                val isSafe = MultitaskingManager.getUserWhitelist(context).contains(pkg) ||
-                             MultitaskingManager.protectedApps.contains(pkg)
+                val (realPkg, userId) = FreezerManager.parsePackageKey(pkg)
+                val isAudio = activeAudio.contains(realPkg)
+                val isSafe = if (userId == 0) {
+                    userWhitelist.contains(pkg) || userWhitelist.contains(realPkg) ||
+                        MultitaskingManager.protectedApps.contains(pkg) || MultitaskingManager.protectedApps.contains(realPkg)
+                } else {
+                    userWhitelist.contains(pkg) || MultitaskingManager.protectedApps.contains(pkg)
+                }
                 val isSpecial = specialApps.contains(pkg)
                 val isFgsImmune = FreezerManager.isFgsImmunityEnabled(context, pkg)
                 val isDownloading = if (!isSpecial && isFgsImmune) hasActiveForegroundTask(pkg) else false

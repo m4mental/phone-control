@@ -715,9 +715,9 @@ object PowerampPresetManager {
 
     fun getDevicePresetName(context: Context, type: AudioOutputType): String {
         val defaultPreset = when (type) {
-            AudioOutputType.SPEAKER -> "Speaker Clarity Guard"
-            AudioOutputType.BLUETOOTH -> "Nothing Ear (2) - Harman Target"
-            AudioOutputType.WIRED -> "Audiophile Harman Target"
+            AudioOutputType.SPEAKER -> "Phone Speaker [Clarity Guard]"
+            AudioOutputType.BLUETOOTH -> "Nothing Ear (2) [AutoEQ]"
+            AudioOutputType.WIRED -> "Moondrop Aria [AutoEQ]"
         }
         val key = when (type) {
             AudioOutputType.SPEAKER -> KEY_PROFILE_SPEAKER_PRESET

@@ -195,12 +195,16 @@ object FirewallManager {
             changed = true
         }
 
+        val prefixes = listOf("uid_", "block_wifi_", "block_data_", "label_", "cat_", "userid_", "bandwidth_limit_")
         val uidsToUnblock = mutableListOf<Int>()
         for ((key, value) in prefs.all) {
-            if (key.startsWith("uid_$uninstalledPkg") && value is Int && value != -1) {
+            val matchesUid = key == "uid_$uninstalledPkg" || key.startsWith("uid_$uninstalledPkg:")
+            if (matchesUid && value is Int && value != -1) {
                 uidsToUnblock.add(value)
             }
-            if (key.startsWith(uninstalledPkg) || key.startsWith("uid_$uninstalledPkg") || key.startsWith("block_wifi_$uninstalledPkg") || key.startsWith("block_data_$uninstalledPkg")) {
+            val shouldRemove = key == uninstalledPkg || key.startsWith("$uninstalledPkg:") ||
+                prefixes.any { prefix -> key == "$prefix$uninstalledPkg" || key.startsWith("$prefix$uninstalledPkg:") }
+            if (shouldRemove) {
                 editor.remove(key)
                 changed = true
             }
@@ -257,16 +261,20 @@ object FirewallManager {
         kotlin.concurrent.thread {
             try {
                 val res = ShellUtils.runAsRoot("settings get secure sysui_qs_tiles", 2500)
+                if (res.exitCode != 0) {
+                    Log.w(TAG, "Aborting QS tile injection for $comp: read failed (exitCode=${res.exitCode})")
+                    return@thread
+                }
                 val current = res.output.trim()
-                if (current.isNotEmpty() && current != "null" && res.exitCode == 0) {
+                if (current.isNotEmpty() && current != "null") {
                     val list = current.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
                     if (!list.contains(comp)) {
                         list.add(comp)
                         val newTiles = list.joinToString(",")
-                        ShellUtils.fastCmd("settings put secure sysui_qs_tiles \"$newTiles\"")
+                        ShellUtils.fastCmd("settings put secure sysui_qs_tiles ${ShellUtils.shellQuote(newTiles)}")
                     }
                 } else {
-                    ShellUtils.fastCmd("settings put secure sysui_qs_tiles \"$comp\"")
+                    ShellUtils.fastCmd("settings put secure sysui_qs_tiles ${ShellUtils.shellQuote(comp)}")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error injecting tile $comp into sysui_qs_tiles: ${e.message}")
@@ -362,7 +370,7 @@ object FirewallManager {
                     val userManager = context.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
                     val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? android.content.pm.LauncherApps
                     val targetUser = userManager?.userProfiles?.find {
-                        Regex("""\d+""").find(it.toString())?.value?.toIntOrNull() == userId
+                        Regex("""UserHandle\{(\d+)\}""").find(it.toString())?.groupValues?.getOrNull(1)?.toIntOrNull() == userId
                     }
                     if (targetUser != null && launcherApps != null) {
                         val acts = launcherApps.getActivityList(pkg, targetUser)

@@ -99,10 +99,14 @@ class PerAppActivity : AppCompatActivity() {
             }
             
             // Phase 6: Show LIVE badge if running
+            val pkgFocusRegex = Regex("""\s${Regex.escape(packageName)}/""")
             thread {
                 val topApp = ShellUtils.runAsRoot("dumpsys window | grep mCurrentFocus").output
-                if (topApp.contains(packageName)) {
-                    runOnUiThread { tvLiveBadge.visibility = View.VISIBLE }
+                if (pkgFocusRegex.containsMatchIn(topApp)) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        tvLiveBadge.visibility = View.VISIBLE
+                    }
                 }
             }
             
@@ -267,7 +271,7 @@ class PerAppActivity : AppCompatActivity() {
                 // Live Tuning - Apply if app is currently in foreground
                 thread {
                     val topApp = ShellUtils.runAsRoot("dumpsys window | grep mCurrentFocus").output
-                    if (topApp.contains(packageName)) {
+                    if (pkgFocusRegex.containsMatchIn(topApp)) {
                         if (mode == "Custom") {
                             TweakManager.applyCustomAppProfile(lMin, lMax, bMin, bMax, gov)
                         } else if (mode != "Auto") {
@@ -286,27 +290,26 @@ class PerAppActivity : AppCompatActivity() {
             // SeekBars Left-to-Right Listeners
             val seekBarListener = object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        when (sb?.id) {
-                            R.id.sbLittleMin -> {
-                                if (progress > sbLittleMax.progress) {
-                                    sbLittleMax.progress = progress
-                                }
+                    if (!fromUser) return
+                    when (sb?.id) {
+                        R.id.sbLittleMin -> {
+                            if (progress > sbLittleMax.progress) {
+                                sbLittleMax.progress = progress
                             }
-                            R.id.sbLittleMax -> {
-                                if (progress < sbLittleMin.progress) {
-                                    sbLittleMin.progress = progress
-                                }
+                        }
+                        R.id.sbLittleMax -> {
+                            if (progress < sbLittleMin.progress) {
+                                sbLittleMin.progress = progress
                             }
-                            R.id.sbBigMin -> {
-                                if (progress > sbBigMax.progress) {
-                                    sbBigMax.progress = progress
-                                }
+                        }
+                        R.id.sbBigMin -> {
+                            if (progress > sbBigMax.progress) {
+                                sbBigMax.progress = progress
                             }
-                            R.id.sbBigMax -> {
-                                if (progress < sbBigMin.progress) {
-                                    sbBigMin.progress = progress
-                                }
+                        }
+                        R.id.sbBigMax -> {
+                            if (progress < sbBigMin.progress) {
+                                sbBigMin.progress = progress
                             }
                         }
                     }
@@ -314,12 +317,13 @@ class PerAppActivity : AppCompatActivity() {
                     tvLittleMaxLabel.text = "Max Frequency: ${littleFreqValues[sbLittleMax.progress] / 1000} MHz"
                     tvBigMinLabel.text = "Min Frequency: ${bigFreqValues[sbBigMin.progress] / 1000} MHz"
                     tvBigMaxLabel.text = "Max Frequency: ${bigFreqValues[sbBigMax.progress] / 1000} MHz"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
                     if (rgMode.checkedRadioButtonId == R.id.rbModeCustom) {
                         onConfigChange()
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
             }
 
             sbLittleMin.setOnSeekBarChangeListener(seekBarListener)

@@ -7,14 +7,20 @@
     <cloud-backup disableIfNoEncryptionCapabilities="true">
         <exclude domain="file" path="phone_control_daemon.sh" />
         <exclude domain="file" path="daemon.log" />
-        <exclude domain="file" path="adb_history" />
+        <exclude domain="sharedpref" path="adb_history.xml" />
+        <exclude domain="sharedpref" path="app_security.xml" />
+        <exclude domain="sharedpref" path="firewall_prefs.xml" />
+        <exclude domain="sharedpref" path="dynamic_privacy_prefs.xml" />
         <exclude domain="sharedpref" path="tower_prefs.xml" />
         <exclude domain="sharedpref" path="tower_prefs" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="phone_control_daemon.sh" />
         <exclude domain="file" path="daemon.log" />
-        <exclude domain="file" path="adb_history" />
+        <exclude domain="sharedpref" path="adb_history.xml" />
+        <exclude domain="sharedpref" path="app_security.xml" />
+        <exclude domain="sharedpref" path="firewall_prefs.xml" />
+        <exclude domain="sharedpref" path="dynamic_privacy_prefs.xml" />
         <exclude domain="sharedpref" path="tower_prefs.xml" />
         <exclude domain="sharedpref" path="tower_prefs" />
     </device-transfer>

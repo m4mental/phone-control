@@ -8,9 +8,13 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class BackupService : Service() {
+
+    private val workerExecutor = Executors.newSingleThreadExecutor()
+    private val activeJobs = AtomicInteger(0)
 
     companion object {
         const val ACTION_BACKUP = "ACTION_BACKUP"
@@ -68,8 +72,10 @@ class BackupService : Service() {
                 startBatchRestore(arrayListOf(backupPath), restoreApk, restoreData, restoreObb)
             }
             else -> {
-                stopForeground(true)
-                stopSelf()
+                if (activeJobs.get() == 0) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
 
@@ -84,7 +90,8 @@ class BackupService : Service() {
         includeData: Boolean,
         includeObb: Boolean
     ) {
-        thread {
+        activeJobs.incrementAndGet()
+        workerExecutor.execute {
             var successCount = 0
             var failCount = 0
             val total = packages.size
@@ -92,14 +99,18 @@ class BackupService : Service() {
             try {
                 for ((index, pkg) in packages.withIndex()) {
                     val appNum = index + 1
+                    if (!ShellUtils.isValidPackageName(pkg)) {
+                        failCount++
+                        continue
+                    }
                     val info = AppBackupManager.getAppInfo(this, pkg)?.copy(notes = notes)
                     val appName = info?.appName ?: pkg
 
-                    updateProgress("📦 Backing up ($appNum/$total)", "Processing $appName...", ((appNum - 1) * 100) / total)
+                    updateProgress("📦 Backing up ($appNum/$total)", "Processing $appName...", ((appNum - 1) * 100) / maxOf(total, 1))
 
                     if (info != null) {
                         val success = AppBackupManager.performBackup(this, info, path, includeApk, includeData, includeObb) { progress, status ->
-                            val overall = (((appNum - 1) * 100) + progress) / total
+                            val overall = (((appNum - 1) * 100) + progress) / maxOf(total, 1)
                             updateProgress("📦 Backing up ($appNum/$total): $appName", "$status ($progress%)", overall)
                         }
                         if (success) successCount++ else failCount++
@@ -108,7 +119,10 @@ class BackupService : Service() {
                     }
                 }
 
-                val sizeOutput = ShellUtils.runAsRoot("du -sh $path 2>/dev/null | tail -n 1 | cut -f1").output.trim()
+                val sizeOutput = if (ShellUtils.isPathContained(path, "/sdcard/PHONE_CONTROL")) {
+                    val qPath = ShellUtils.shellQuote(path)
+                    ShellUtils.runAsRoot("du -sh $qPath 2>/dev/null | tail -n 1 | cut -f1", 15000).output.trim()
+                } else ""
                 val sizeText = if (sizeOutput.isNotBlank()) " • Total Vault: $sizeOutput" else ""
 
                 if (successCount > 0) {
@@ -125,8 +139,11 @@ class BackupService : Service() {
                 Log.e("BackupService", "Batch Backup error", e)
                 showFailureNotification("❌ Backup Error", e.localizedMessage ?: "Unknown error occurred.")
             } finally {
-                stopForeground(true)
-                stopSelf()
+                if (activeJobs.decrementAndGet() <= 0) {
+                    activeJobs.set(0)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
@@ -137,23 +154,30 @@ class BackupService : Service() {
         restoreData: Boolean,
         restoreObb: Boolean
     ) {
-        thread {
+        activeJobs.incrementAndGet()
+        workerExecutor.execute {
             var successCount = 0
             var failCount = 0
             val total = backupPaths.size
+            val vaultBase = BackupManager.getAutoVaultPath()
 
             try {
                 for ((index, bPath) in backupPaths.withIndex()) {
                     val appNum = index + 1
-                    val infoFile = ShellUtils.runAsRoot("cat $bPath/info.json").output
+                    if (!ShellUtils.isPathContained(bPath, "/sdcard/PHONE_CONTROL") || bPath == vaultBase) {
+                        failCount++
+                        continue
+                    }
+                    val qInfoPath = ShellUtils.shellQuote("$bPath/info.json")
+                    val infoFile = ShellUtils.runAsRoot("cat $qInfoPath", 15000).output
                     val appName = try {
                         org.json.JSONObject(infoFile).optString("app_name", "App")
                     } catch (e: Exception) { "App" }
 
-                    updateProgress("🔄 Restoring ($appNum/$total)", "Verifying $appName...", ((appNum - 1) * 100) / total)
+                    updateProgress("🔄 Restoring ($appNum/$total)", "Verifying $appName...", ((appNum - 1) * 100) / maxOf(total, 1))
 
                     val success = AppBackupManager.performRestore(this, bPath, restoreApk, restoreData, restoreObb) { progress, status ->
-                        val overall = (((appNum - 1) * 100) + progress) / total
+                        val overall = (((appNum - 1) * 100) + progress) / maxOf(total, 1)
                         updateProgress("🔄 Restoring ($appNum/$total): $appName", "$status ($progress%)", overall)
                     }
 
@@ -174,8 +198,11 @@ class BackupService : Service() {
                 Log.e("BackupService", "Batch Restore error", e)
                 showFailureNotification("❌ Restore Error", e.localizedMessage ?: "Unknown error occurred.")
             } finally {
-                stopForeground(true)
-                stopSelf()
+                if (activeJobs.decrementAndGet() <= 0) {
+                    activeJobs.set(0)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
@@ -270,6 +297,11 @@ class BackupService : Service() {
             }
             manager.createNotificationChannel(completeChannel)
         }
+    }
+
+    override fun onDestroy() {
+        workerExecutor.shutdown()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.telephony.*
@@ -87,26 +88,57 @@ class HomeTowerLockActivity : AppCompatActivity() {
         updateTowerInfo()
     }
 
+    private fun findModemNode(): String? {
+        val node = ShellUtils.runAsRoot(
+            "if [ -e /dev/radio/pttycmd1 ]; then echo /dev/radio/pttycmd1; elif [ -e /dev/ttyC0 ]; then echo /dev/ttyC0; fi"
+        ).output.trim()
+        return node.takeIf { it == "/dev/radio/pttycmd1" || it == "/dev/ttyC0" }
+    }
+
+    private fun isInActiveCall(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null) {
+            val mode = audioManager.mode
+            if (mode == AudioManager.MODE_IN_CALL ||
+                mode == AudioManager.MODE_IN_COMMUNICATION ||
+                mode == AudioManager.MODE_RINGTONE
+            ) {
+                return true
+            }
+        }
+        return try {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            @Suppress("DEPRECATION")
+            tm != null && tm.callState != TelephonyManager.CALL_STATE_IDLE
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun apply5gAntiSleep(enabled: Boolean) {
         scope.launch(Dispatchers.IO) {
+            val node = findModemNode()
+            val cmds = mutableListOf<String>()
             if (enabled) {
-                val cmds = listOf(
-                    "echo -e \"AT+E5GSWITCH=1\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null",
-                    "echo -e \"AT+EPOWERCONF=0\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null",
-                    "echo -e \"AT+E5GSWITCH=1\\r\\n\" > /dev/ttyC0 2>/dev/null",
-                    "setprop persist.vendor.radio.md_sleep_threshold -100",
-                    "setprop persist.vendor.radio.smart5g 0",
-                    "setprop persist.vendor.radio.smart5g.mode 0"
-                )
+                if (node != null) {
+                    cmds.add("printf 'AT+E5GSWITCH=1\\r\\n' > $node")
+                    cmds.add("printf 'AT+EPOWERCONF=0\\r\\n' > $node")
+                }
+                cmds.add("setprop persist.vendor.radio.md_sleep_threshold -100")
+                cmds.add("setprop persist.vendor.radio.smart5g 0")
+                cmds.add("setprop persist.vendor.radio.smart5g.mode 0")
                 ShellUtils.runCommandsAsRoot(cmds)
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@HomeTowerLockActivity, "5G Modem Anti-Sleep ON (Keep-Alive Active)", Toast.LENGTH_SHORT).show()
                 }
             } else {
-                val cmds = listOf(
-                    "echo -e \"AT+EPOWERCONF=1\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null",
-                    "setprop persist.vendor.radio.smart5g 1"
-                )
+                if (node != null) {
+                    cmds.add("printf 'AT+E5GSWITCH=0\\r\\n' > $node")
+                    cmds.add("printf 'AT+EPOWERCONF=1\\r\\n' > $node")
+                }
+                cmds.add("setprop persist.vendor.radio.md_sleep_threshold 0")
+                cmds.add("setprop persist.vendor.radio.smart5g 1")
+                cmds.add("setprop persist.vendor.radio.smart5g.mode 1")
                 ShellUtils.runCommandsAsRoot(cmds)
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@HomeTowerLockActivity, "5G Modem Anti-Sleep OFF (Default Power Save)", Toast.LENGTH_SHORT).show()
@@ -291,14 +323,27 @@ class HomeTowerLockActivity : AppCompatActivity() {
 
     private fun releaseLock() {
         scope.launch(Dispatchers.IO) {
-            val cmd1 = "echo -e \"AT+ECELL=0\\r\\n\" > /dev/ttyC0 2>/dev/null"
-            val cmd2 = "echo -e \"AT+ECELL=0\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null"
-            val refresh = "cmd connectivity airplane-mode enable && sleep 1 && cmd connectivity airplane-mode disable"
-            
-            ShellUtils.runAsRoot(cmd1)
-            ShellUtils.runAsRoot(cmd2)
-            ShellUtils.runAsRoot(refresh)
-            
+            val node = findModemNode()
+            if (node == null) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@HomeTowerLockActivity, "Modem AT node not found", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            val res = ShellUtils.runAsRoot("printf 'AT+ECELL=0\\r\\n' > $node")
+            if (res.exitCode != 0) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@HomeTowerLockActivity, "Failed to release modem lock (exit ${res.exitCode})", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            val inCall = isInActiveCall()
+            if (!inCall) {
+                ShellUtils.runAsRoot("cmd connectivity airplane-mode enable && sleep 1 && cmd connectivity airplane-mode disable")
+            }
+
             getSharedPreferences("tower_prefs", MODE_PRIVATE).edit().apply {
                 putBoolean(DaemonManager.PREF_IS_TOWER_LOCKED, false)
                 apply()
@@ -306,30 +351,52 @@ class HomeTowerLockActivity : AppCompatActivity() {
 
             withContext(Dispatchers.Main) {
                 updateSavedInfo()
-                Toast.makeText(this@HomeTowerLockActivity, "Modem Lock Released (Auto Roaming)", Toast.LENGTH_SHORT).show()
+                val msg = if (inCall) {
+                    "Modem Lock Released (airplane refresh skipped during active call)"
+                } else {
+                    "Modem Lock Released (Auto Roaming)"
+                }
+                Toast.makeText(this@HomeTowerLockActivity, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun applyManual() {
-        val pciStr = etManualPci.text.toString()
-        val earfcnStr = etManualEarfcn.text.toString()
+        val pciStr = etManualPci.text.toString().trim()
+        val earfcnStr = etManualEarfcn.text.toString().trim()
 
         if (pciStr.isEmpty() || earfcnStr.isEmpty()) {
             Toast.makeText(this, "Enter PCI and EARFCN", Toast.LENGTH_SHORT).show()
             return
         }
 
-        executeRadioLock(earfcnStr.toInt(), pciStr.toInt(), "MANUAL LOCK ACTIVE")
+        val pci = pciStr.toIntOrNull()
+        val earfcn = earfcnStr.toIntOrNull()
+        if (pci == null || pci !in 0..1007 || earfcn == null || earfcn !in 0..3279165) {
+            Toast.makeText(this, "Invalid values (PCI: 0-1007, EARFCN/NR-ARFCN: 0-3279165)", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        executeRadioLock(earfcn, pci, "MANUAL LOCK ACTIVE")
     }
 
     private fun executeRadioLock(earfcn: Int, pci: Int, statusText: String) {
         scope.launch(Dispatchers.IO) {
-            val cmd1 = "echo -e \"AT+ECELL=1,$earfcn,$pci\\r\\n\" > /dev/ttyC0 2>/dev/null"
-            val cmd2 = "echo -e \"AT+ECELL=1,$earfcn,$pci\\r\\n\" > /dev/radio/pttycmd1 2>/dev/null"
-            
-            ShellUtils.runAsRoot(cmd1)
-            ShellUtils.runAsRoot(cmd2)
+            val node = findModemNode()
+            if (node == null) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@HomeTowerLockActivity, "Modem AT node not found", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            val res = ShellUtils.runAsRoot("printf 'AT+ECELL=1,%d,%d\\r\\n' $earfcn $pci > $node")
+            if (res.exitCode != 0) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@HomeTowerLockActivity, "Failed to lock baseband (exit ${res.exitCode})", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
 
             getSharedPreferences("tower_prefs", MODE_PRIVATE).edit().apply {
                 putBoolean(DaemonManager.PREF_IS_TOWER_LOCKED, true)

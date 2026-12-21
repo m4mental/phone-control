@@ -2,6 +2,7 @@ package com.example.phonecontrol
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.util.LruCache
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -22,7 +23,7 @@ object AppCacheManager {
     var cachedSystemApps: List<AppExtractorManager.AppItem>? = null
 
     // Per-package icon and label cache for fast recyclerview binding
-    val iconCache = ConcurrentHashMap<String, Drawable>()
+    val iconCache = LruCache<String, Drawable>(150)
     val labelCache = ConcurrentHashMap<String, String>()
 
     private var lastCacheTimestamp = 0L
@@ -39,6 +40,10 @@ object AppCacheManager {
         }
         val apps = AppExtractorManager.getInstalledApps(context, includeSystem = false)
         cachedUserApps = apps
+        if (forceRefresh) {
+            cachedAllApps = null
+            cachedSystemApps = null
+        }
         lastCacheTimestamp = System.currentTimeMillis()
         return apps
     }
@@ -61,7 +66,7 @@ object AppCacheManager {
         cachedUserApps = null
         cachedAllApps = null
         cachedSystemApps = null
-        iconCache.clear()
+        iconCache.evictAll()
         labelCache.clear()
         lastCacheTimestamp = 0L
     }

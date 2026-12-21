@@ -9,7 +9,12 @@ object MultitaskingManager {
      */
     val protectedApps = listOf(
         "com.example.phonecontrol",
-        "com.google.android.gms"
+        "com.google.android.gms",
+        "com.google.android.dialer",
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.android.server.telecomui",
+        "com.nothing.phone"
     )
 
     private const val PREF_KEY_UNIVERSAL_WHITELIST = "universal_protected_whitelist"
@@ -74,7 +79,9 @@ object MultitaskingManager {
 
         thread {
             val (pkg, userId) = FreezerManager.parsePackageKey(packageName)
-            ShellUtils.fastCmd("dumpsys deviceidle whitelist -$pkg 2>/dev/null; dumpsys deviceidle except-idle-whitelist -$pkg 2>/dev/null")
+            if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return@thread
+            val qPkg = ShellUtils.shellQuote(pkg)
+            ShellUtils.fastCmd("dumpsys deviceidle whitelist -$qPkg 2>/dev/null; dumpsys deviceidle except-idle-whitelist -$qPkg 2>/dev/null")
         }
     }
 
@@ -85,6 +92,9 @@ object MultitaskingManager {
     fun grantFullExemption(packageName: String, context: Context? = null) {
         thread {
             val (pkg, userId) = FreezerManager.parsePackageKey(packageName)
+            if (!ShellUtils.isValidPackageName(pkg) || userId < 0) return@thread
+            val qPkg = ShellUtils.shellQuote(pkg)
+            val qPkgMatch = ShellUtils.shellQuote("package:$pkg ")
             val uid = try {
                 if (userId != 0 && context != null) {
                     ProfileAppUtils.getInstalledAppsAcrossProfiles(context).find { it.packageName == pkg && it.userId == userId }?.uid
@@ -94,21 +104,21 @@ object MultitaskingManager {
             } catch (e: Exception) { null }
 
             val batchCommands = mutableListOf(
-                "dumpsys deviceidle whitelist +$pkg 2>/dev/null",
-                "cmd deviceidle whitelist +$pkg 2>/dev/null",
-                "dumpsys deviceidle except-idle-whitelist +$pkg 2>/dev/null",
-                "cmd appops set --user $userId $pkg RUN_IN_BACKGROUND allow 2>/dev/null || cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null",
-                "cmd appops set --user $userId $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
-                "cmd appops set --user $userId $pkg WAKE_LOCK allow 2>/dev/null || cmd appops set $pkg WAKE_LOCK allow 2>/dev/null",
-                "cmd appops set --user $userId $pkg SYSTEM_ALERT_WINDOW allow 2>/dev/null || cmd appops set $pkg SYSTEM_ALERT_WINDOW allow 2>/dev/null",
-                "am set-standby-bucket --user $userId $pkg active 2>/dev/null || am set-standby-bucket $pkg active 2>/dev/null",
-                "cmd activity set-inactive --user $userId $pkg false 2>/dev/null || cmd activity set-inactive $pkg false 2>/dev/null"
+                "dumpsys deviceidle whitelist +$qPkg 2>/dev/null",
+                "cmd deviceidle whitelist +$qPkg 2>/dev/null",
+                "dumpsys deviceidle except-idle-whitelist +$qPkg 2>/dev/null",
+                "cmd appops set --user $userId $qPkg RUN_IN_BACKGROUND allow 2>/dev/null || cmd appops set $qPkg RUN_IN_BACKGROUND allow 2>/dev/null",
+                "cmd appops set --user $userId $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || cmd appops set $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
+                "cmd appops set --user $userId $qPkg WAKE_LOCK allow 2>/dev/null || cmd appops set $qPkg WAKE_LOCK allow 2>/dev/null",
+                "cmd appops set --user $userId $qPkg SYSTEM_ALERT_WINDOW allow 2>/dev/null || cmd appops set $qPkg SYSTEM_ALERT_WINDOW allow 2>/dev/null",
+                "am set-standby-bucket --user $userId $qPkg active 2>/dev/null || am set-standby-bucket $qPkg active 2>/dev/null",
+                "cmd activity set-inactive --user $userId $qPkg false 2>/dev/null || cmd activity set-inactive $qPkg false 2>/dev/null"
             )
             if (uid != null && uid > 0) {
                 batchCommands.add("cmd netpolicy add restrict-background-whitelist $uid 2>/dev/null")
                 batchCommands.add("cmd netpolicy add app-idle-whitelist $uid 2>/dev/null")
             } else {
-                batchCommands.add("pkg_uid=\$(pm list packages --user $userId -U 2>/dev/null | grep \"package:$pkg \" | sed -n 's/.*uid://p'); if [ -n \"\$pkg_uid\" ]; then cmd netpolicy add restrict-background-whitelist \$pkg_uid 2>/dev/null; cmd netpolicy add app-idle-whitelist \$pkg_uid 2>/dev/null; fi")
+                batchCommands.add("pkg_uid=\$(pm list packages --user $userId -U 2>/dev/null | grep -F $qPkgMatch | sed -n 's/.*uid://p'); if [ -n \"\$pkg_uid\" ]; then cmd netpolicy add restrict-background-whitelist \$pkg_uid 2>/dev/null; cmd netpolicy add app-idle-whitelist \$pkg_uid 2>/dev/null; fi")
             }
             ShellUtils.fastBatchCmd(batchCommands)
         }

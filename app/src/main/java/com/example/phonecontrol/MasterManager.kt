@@ -64,7 +64,13 @@ object MasterManager {
             "echo 0 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null",
             "echo 0 > /sys/class/kgsl/kgsl-3d0/force_rail_on 2>/dev/null",
             "echo 0 > /sys/module/pvrsrvkm/parameters/gpu_performance_mode 2>/dev/null",
-            "echo 0 > /sys/devices/platform/13040000.mali/power_policy 2>/dev/null"
+            "echo 0 > /sys/devices/platform/13040000.mali/power_policy 2>/dev/null",
+            "echo 0 > /sys/module/ged/parameters/boost_gpu_enable 2>/dev/null",
+            "echo 0 > /sys/module/ged/parameters/ged_boost_enable 2>/dev/null",
+            "echo 0 > /sys/module/ged/parameters/ged_smart_boost 2>/dev/null",
+            "echo 0 > /sys/module/ged/parameters/is_GED_KPI_enabled 2>/dev/null",
+            "echo 0 > /sys/module/fbt_cpu/parameters/bsp_fbt_opt 2>/dev/null",
+            "settings put global heads_up_notifications_enabled 1 2>/dev/null"
         )
         val resKernel = ShellUtils.runCommandsAsRoot(cpuKernelCmds)
         if (resKernel.exitCode != 0) {
@@ -126,27 +132,64 @@ object MasterManager {
         try {
             val firewallPrefs = context.getSharedPreferences("firewall_prefs", Context.MODE_PRIVATE)
             val blockedPkgs = firewallPrefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+            val turboPrefs = context.getSharedPreferences("game_turbo_prefs", Context.MODE_PRIVATE)
+            val gamePkgs = turboPrefs.getStringSet("game_packages", emptySet()) ?: emptySet()
             val pm = context.packageManager
             val uids = mutableSetOf<Int>()
-            for (pkg in blockedPkgs) {
-                val storedUid = firewallPrefs.getInt("uid_$pkg", -1)
-                if (storedUid != -1) {
+            for (entry in blockedPkgs) {
+                val storedUid = firewallPrefs.getInt("uid_$entry", -1)
+                if (storedUid > 0) {
                     uids.add(storedUid)
                 }
-                try {
-                    val uid = pm.getApplicationInfo(pkg, 0).uid
-                    uids.add(uid)
-                } catch (_: Exception) {}
+                val pkg = if (entry.contains(":")) entry.substringBefore(":") else entry
+                if (ShellUtils.isValidPackageName(pkg)) {
+                    try {
+                        val uid = pm.getApplicationInfo(pkg, 0).uid
+                        if (uid > 0) uids.add(uid)
+                    } catch (_: Exception) {}
+                }
             }
             for (entry in firewallPrefs.all) {
                 if (entry.key.startsWith("uid_") && entry.value is Int) {
-                    uids.add(entry.value as Int)
+                    val uid = entry.value as Int
+                    if (uid > 0) uids.add(uid)
                 }
             }
-            for (uid in uids) {
-                while (ShellUtils.runAsRoot("iptables -D OUTPUT -m owner --uid-owner $uid -j REJECT 2>/dev/null").exitCode == 0) {}
-                while (ShellUtils.runAsRoot("ip6tables -D OUTPUT -m owner --uid-owner $uid -j REJECT 2>/dev/null").exitCode == 0) {}
+            for (gamePkg in gamePkgs) {
+                if (ShellUtils.isValidPackageName(gamePkg)) {
+                    try {
+                        val uid = pm.getApplicationInfo(gamePkg, 0).uid
+                        if (uid > 0) uids.add(uid)
+                    } catch (_: Exception) {}
+                }
             }
+            val ifaces = listOf("wlan+", "rmnet+", "ccmni+", "pdp+", "wwan+")
+            for (uid in uids) {
+                val chain = "PC_QOS_$uid"
+                val cleanupCmds = mutableListOf<String>()
+                cleanupCmds.add("while iptables -w 2 -D OUTPUT -m owner --uid-owner $uid -j REJECT 2>/dev/null; do :; done")
+                cleanupCmds.add("while ip6tables -w 2 -D OUTPUT -m owner --uid-owner $uid -j REJECT 2>/dev/null; do :; done")
+                for (iface in ifaces) {
+                    cleanupCmds.add("while iptables -w 2 -D OUTPUT -o $iface -m owner --uid-owner $uid -j REJECT 2>/dev/null; do :; done")
+                    cleanupCmds.add("while ip6tables -w 2 -D OUTPUT -o $iface -m owner --uid-owner $uid -j REJECT 2>/dev/null; do :; done")
+                }
+                cleanupCmds.add("while iptables -w 2 -D OUTPUT -m owner --uid-owner $uid -j $chain 2>/dev/null; do :; done")
+                cleanupCmds.add("while ip6tables -w 2 -D OUTPUT -m owner --uid-owner $uid -j $chain 2>/dev/null; do :; done")
+                cleanupCmds.add("iptables -w 2 -F $chain 2>/dev/null; iptables -w 2 -X $chain 2>/dev/null")
+                cleanupCmds.add("ip6tables -w 2 -F $chain 2>/dev/null; ip6tables -w 2 -X $chain 2>/dev/null")
+                cleanupCmds.add("while iptables -w 2 -t mangle -D OUTPUT -m owner --uid-owner $uid -j MARK --set-mark 1 2>/dev/null; do :; done")
+                cleanupCmds.add("while iptables -w 2 -t mangle -D OUTPUT -m owner --uid-owner $uid -j TOS --set-tos Minimize-Delay 2>/dev/null; do :; done")
+                ShellUtils.runCommandsAsRoot(cleanupCmds)
+            }
+            // Also purge any orphaned PC_QOS_* chains left from uninstalled apps
+            ShellUtils.runAsRoot(
+                "for t in iptables ip6tables; do " +
+                "for c in \$(\$t -w 2 -S 2>/dev/null | awk '/^-N PC_QOS_[0-9]+$/{print \$2}'); do " +
+                "u=\"\${c#PC_QOS_}\"; " +
+                "while \$t -w 2 -D OUTPUT -m owner --uid-owner \"\$u\" -j \"\$c\" 2>/dev/null; do :; done; " +
+                "\$t -w 2 -F \"\$c\" 2>/dev/null; \$t -w 2 -X \"\$c\" 2>/dev/null; " +
+                "done; done"
+            )
         } catch (_: Exception) {}
 
         val netResetCmds = listOf(
@@ -190,7 +233,10 @@ object MasterManager {
         val currentServices = ShellUtils.runAsRoot("settings get secure enabled_accessibility_services").output.trim()
         if (currentServices.contains(serviceComponent)) {
             val cleaned = currentServices.split(":").filter { it != serviceComponent }.joinToString(":")
-            ShellUtils.fastCmd("settings put secure enabled_accessibility_services '$cleaned'")
+            val resAcc = ShellUtils.runAsRoot("settings put secure enabled_accessibility_services ${ShellUtils.shellQuote(cleaned)}")
+            if (resAcc.exitCode != 0) {
+                failedSteps.add("Accessibility Cleanup (${resAcc.exitCode})")
+            }
         }
 
         // 9. Delete Temporary Files
@@ -252,7 +298,7 @@ object MasterManager {
 
         UpdateShieldManager.setMasterEnabled(context, false)
         PackageInstallerManager.setDefaultInstallerEnabled(context, false)
-        DynamicPrivacyManager.unlockAllGuardedApps(context)
+        DynamicPrivacyManager.unlockAllGuardedApps(context, sync = true)
         context.getSharedPreferences("dynamic_privacy_prefs", Context.MODE_PRIVATE).edit().clear().apply()
         editor.putBoolean("dynamic_privacy_enabled", false)
 

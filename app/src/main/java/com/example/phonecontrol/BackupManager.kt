@@ -23,8 +23,8 @@ object BackupManager {
         "per_app_prefs",
         "update_shield_prefs",
         "studio_equalizer_prefs",
-        "per_app_eq_prefs",
-        "poweramp_presets"
+        "studio_equalizer_per_app_prefs",
+        "dynamic_privacy_prefs"
     )
 
     private val KNOWN_NAMESPACES = PREF_FILES.toSet()
@@ -287,16 +287,22 @@ object BackupManager {
         kotlin.concurrent.thread {
             try {
                 ensureStorageStructure()
-                val dir = File(CONFIG_DIR)
-                val backupFiles = dir.listFiles { file -> file.name.startsWith("Config_Backup_") && file.name.endsWith(".json") }
+                val lsRes = ShellUtils.runAsRootUntruncated("ls -1 " + ShellUtils.shellQuote(CONFIG_DIR) + " 2>/dev/null", 10000)
+                if (!lsRes.isSuccess) return@thread
+
+                val backupFiles = lsRes.output.lines()
+                    .map { it.trim() }
+                    .filter { it.startsWith("Config_Backup_") && it.endsWith(".json") }
                 val sevenDaysMs = 7 * 24 * 60 * 60 * 1000L
                 val now = System.currentTimeMillis()
 
-                val shouldBackup = if (backupFiles.isNullOrEmpty()) {
+                val shouldBackup = if (backupFiles.isEmpty()) {
                     true
                 } else {
-                    val latestTime = backupFiles.maxOfOrNull { it.lastModified() } ?: 0L
-                    (now - latestTime) > sevenDaysMs
+                    val latestTime = backupFiles.mapNotNull { name ->
+                        name.removePrefix("Config_Backup_").removeSuffix(".json").toLongOrNull()
+                    }.maxOrNull() ?: 0L
+                    latestTime <= 0L || (now - latestTime) > sevenDaysMs
                 }
 
                 if (shouldBackup) {

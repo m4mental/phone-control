@@ -1,8 +1,12 @@
 package com.example.phonecontrol
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.*
 import android.provider.Settings
@@ -51,7 +55,22 @@ class FloatingHudService : Service() {
     @Volatile private var isViewAttached = false
     private var metricsThread: Thread? = null
     private var retryAddViewRunnable: Runnable? = null
+    private var powerManager: PowerManager? = null
+    private var isScreenReceiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> stopMetricsLoop()
+                Intent.ACTION_SCREEN_ON -> {
+                    if (!isDestroyed && isViewAttached) {
+                        startMetricsLoop()
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,18 +78,52 @@ class FloatingHudService : Service() {
         super.onCreate()
         isRunning = true
         isDestroyed = false
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
-
-        // Ensure overlay permission via Root if not yet granted (off the main thread)
-        if (!Settings.canDrawOverlays(this)) {
-            thread(name = "FloatingHud-PermissionGrant") {
-                ShellUtils.fastCmdResult("appops set ${ShellUtils.shellQuote(packageName)} SYSTEM_ALERT_WINDOW allow && pm grant ${ShellUtils.shellQuote(packageName)} android.permission.SYSTEM_ALERT_WINDOW", 2000)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification())
         }
 
-        initHudView()
-        startMetricsLoop()
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, screenFilter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenReceiver, screenFilter)
+            }
+            isScreenReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register screen receiver: ${e.message}")
+        }
+
+        // Wait for root overlay permission grant before adding HUD view
+        if (!Settings.canDrawOverlays(this)) {
+            thread(name = "FloatingHud-PermissionGrant") {
+                ShellUtils.runAsRoot(
+                    "appops set ${ShellUtils.shellQuote(packageName)} SYSTEM_ALERT_WINDOW allow && pm grant ${ShellUtils.shellQuote(packageName)} android.permission.SYSTEM_ALERT_WINDOW",
+                    2000
+                )
+                if (!Settings.canDrawOverlays(this@FloatingHudService)) {
+                    try { Thread.sleep(200) } catch (_: InterruptedException) {}
+                }
+                mainHandler.post {
+                    if (isDestroyed) return@post
+                    if (Settings.canDrawOverlays(this@FloatingHudService)) {
+                        initHudView()
+                    } else {
+                        Log.e(TAG, "Overlay permission still denied after root grant; stopping HUD service")
+                        stopSelf()
+                    }
+                }
+            }
+        } else {
+            initHudView()
+        }
     }
 
     private fun initHudView() {
@@ -161,14 +214,27 @@ class FloatingHudService : Service() {
             false
         }
 
-        if (!isAdded && !isDestroyed) {
+        if (isAdded) {
+            if (powerManager?.isInteractive != false) {
+                startMetricsLoop()
+            }
+        } else if (!isDestroyed) {
             val retry = Runnable {
                 if (isDestroyed || isViewAttached) return@Runnable
+                if (!Settings.canDrawOverlays(this@FloatingHudService)) {
+                    Log.e(TAG, "Overlay permission unavailable on retry; stopping HUD service")
+                    stopSelf()
+                    return@Runnable
+                }
                 try {
                     windowManager?.addView(view, params)
                     isViewAttached = true
+                    if (powerManager?.isInteractive != false) {
+                        startMetricsLoop()
+                    }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Retry add HUD view failed: ${e.message}")
+                    Log.e(TAG, "Retry add HUD view failed: ${e.message}; stopping HUD service")
+                    stopSelf()
                 }
             }
             retryAddViewRunnable = retry
@@ -176,12 +242,24 @@ class FloatingHudService : Service() {
         }
     }
 
+    private fun stopMetricsLoop() {
+        isLoopRunning = false
+        metricsThread?.interrupt()
+        metricsThread = null
+    }
+
     private fun startMetricsLoop() {
+        if (isLoopRunning || isDestroyed || !isViewAttached) return
+        if (powerManager?.isInteractive == false) return
         isLoopRunning = true
         metricsThread = thread(name = "FloatingHud-Metrics") {
             val prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
 
-            while (isLoopRunning) {
+            while (isLoopRunning && !isDestroyed && isViewAttached) {
+                if (powerManager?.isInteractive == false) {
+                    isLoopRunning = false
+                    break
+                }
                 // 1. Read Little & Big Core live frequencies directly from sysfs
                 val littleFreqKHz = readSysfsInt("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
                     .takeIf { it > 0 } ?: readSysfsInt("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
@@ -194,11 +272,14 @@ class FloatingHudService : Service() {
                 val currentMode = TweakManager.currentMode
 
                 val modeLabel = if (perAppMode != null) {
+                    val firstPkg = perAppPkg?.split(",")?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
                     val appLabel = try {
-                        if (!perAppPkg.isNullOrBlank()) {
-                            packageManager.getApplicationLabel(packageManager.getApplicationInfo(perAppPkg, 0)).toString()
+                        if (!firstPkg.isNullOrBlank()) {
+                            packageManager.getApplicationLabel(packageManager.getApplicationInfo(firstPkg, 0)).toString()
                         } else null
-                    } catch (e: Exception) {
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        null
+                    } catch (_: Exception) {
                         null
                     }
                     if (appLabel != null) "$perAppMode ($appLabel)" else perAppMode
@@ -288,13 +369,15 @@ class FloatingHudService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isDestroyed = true
-        isLoopRunning = false
         isRunning = false
+        stopMetricsLoop()
+        if (isScreenReceiverRegistered) {
+            try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+            isScreenReceiverRegistered = false
+        }
         retryAddViewRunnable?.let { mainHandler.removeCallbacks(it) }
         retryAddViewRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
-        metricsThread?.interrupt()
-        metricsThread = null
         HudTileService.updateTile(this)
         if (isViewAttached) {
             try {

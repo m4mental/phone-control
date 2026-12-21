@@ -68,7 +68,7 @@ object PerAppManager {
     fun getConfig(context: Context, packageName: String): AppConfig? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val data = prefs.getString(packageName, null) ?: return null
-        val parts = data.split("|")
+        val parts = data.split("|", limit = 8)
         val customParts = parts.getOrNull(6)?.split(":")
         val customLittleMin = customParts?.getOrNull(0)?.toIntOrNull() ?: 0
         val customLittleMax = customParts?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -129,14 +129,20 @@ object PerAppManager {
         }
         if (activeRules.isEmpty()) return null
 
-        val highestConfig = activeRules.maxByOrNull { getModePriority(it.mode) }
+        val effectiveModeRules = activeRules.filterNot {
+            it.mode == "Custom" && it.customLittleMin == 0 && it.customLittleMax == 0 && it.customBigMin == 0 && it.customBigMax == 0
+        }
+        val highestConfig = effectiveModeRules.maxByOrNull { getModePriority(it.mode) }
         val highestMode = highestConfig?.mode ?: "Auto"
         val highestFps = activeRules.maxByOrNull { getFpsPriority(it.fps) }?.fps ?: "Auto Switch"
         val thermal = if (activeRules.any { it.thermal == "Disabled" }) "Disabled" else "Default"
         val touch = if (activeRules.any { it.touch == "On" }) "On" else "Off"
         val bypass = activeRules.any { it.bypassCharging }
         val dnd = activeRules.any { it.autoDnd }
-        val eqPreset = activeRules.firstOrNull { it.eqPreset != "Default" && it.eqPreset.isNotBlank() }?.eqPreset ?: "Default"
+        val eqPreset = activeRules
+            .filter { it.eqPreset != "Default" && it.eqPreset.isNotBlank() }
+            .maxWithOrNull(compareBy<AppConfig>({ getModePriority(it.mode) }, { getFpsPriority(it.fps) }, { it.eqPreset }))
+            ?.eqPreset ?: "Default"
 
         return AppConfig(
             mode = highestMode,

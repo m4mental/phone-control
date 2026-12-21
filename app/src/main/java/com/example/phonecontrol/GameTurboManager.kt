@@ -109,8 +109,13 @@ object GameTurboManager {
             // 5. Auto Floating HUD
             if (turboPrefs.getBoolean("game_turbo_auto_hud", false)) {
                 if (!FloatingHudService.isRunning) {
-                    wasHudAutoStarted = true
-                    FloatingHudService.start(context)
+                    try {
+                        FloatingHudService.start(context)
+                        wasHudAutoStarted = true
+                    } catch (e: Exception) {
+                        Log.e("GameTurbo", "Failed to auto-start Floating HUD: ${e.message}")
+                        wasHudAutoStarted = false
+                    }
                 }
             }
 
@@ -131,13 +136,18 @@ object GameTurboManager {
 
             Log.d("GameTurbo", "⚡ Beast Mode DEACTIVATING -> Restoring previous state")
 
-            // 1. Reset Governor Rate Limits to normal
+            // 1. Reset Governor Rate Limits & GED/FPSGO boost flags to normal
             val kernelResetCmds = """
                 for p in /sys/devices/system/cpu/cpufreq/policy* /sys/devices/system/cpu/cpufreq; do
                     echo 1000 > ${'$'}p/schedutil/rate_limit_us 2>/dev/null
                     echo 500 > ${'$'}p/schedutil/up_rate_limit_us 2>/dev/null
                     echo 1000 > ${'$'}p/schedutil/down_rate_limit_us 2>/dev/null
                 done
+                echo 0 > /sys/module/ged/parameters/boost_gpu_enable 2>/dev/null
+                echo 0 > /sys/module/ged/parameters/ged_boost_enable 2>/dev/null
+                echo 0 > /sys/module/ged/parameters/ged_smart_boost 2>/dev/null
+                echo 0 > /sys/module/ged/parameters/is_GED_KPI_enabled 2>/dev/null
+                echo 0 > /sys/module/fbt_cpu/parameters/bsp_fbt_opt 2>/dev/null
             """.trimIndent()
             ShellUtils.fastCmd(kernelResetCmds)
 

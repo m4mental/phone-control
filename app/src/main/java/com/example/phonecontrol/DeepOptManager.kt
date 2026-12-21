@@ -19,31 +19,16 @@ object DeepOptManager {
         ShellUtils.fastCmd("echo 3 > /proc/sys/vm/drop_caches")
         Thread.sleep(1000)
 
-        // 2. Junk Cleaning
+        // 2. Junk Cleaning (Safe logs/crash dumps only)
         onProgress("Cleaning System Junk & Logs...")
         val cleanCmds = listOf(
             "rm -rf /data/tombstones/*",
             "rm -rf /data/anr/*",
-            "rm -rf /data/system/dropbox/*",
-            "rm -rf /cache/*",
-            "rm -rf /data/system/usagestats/*",
-            "rm -rf /data/system/package_cache/*"
+            "rm -rf /data/system/dropbox/*"
         )
         ShellUtils.runCommandsAsRoot(cleanCmds)
 
-        // 3. SQLite Database Vacuuming (Compacting System DBs)
-        onProgress("Optimizing System Databases...")
-        // Only vacuum the most important ones manually to save time
-        val dbPaths = listOf(
-            "/data/system/notification_policy.db",
-            "/data/user/0/com.android.providers.settings/databases/settings.db",
-            "/data/user/0/com.android.providers.contacts/databases/contacts2.db"
-        )
-        for (path in dbPaths) {
-            ShellUtils.runAsRoot("sqlite3 $path 'VACUUM;' 2>/dev/null")
-        }
-
-        // 4. File System Trim (UFS/EMMC Refresh)
+        // 3. File System Trim (UFS/EMMC Refresh)
         onProgress("Refreshing Storage (FSTRIM)...")
         ShellUtils.runAsRoot("sm fstrim")
 
