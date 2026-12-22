@@ -716,6 +716,8 @@ class AutoTweakService : Service() {
             if (isServiceDestroyed) return@executeIfAlive
             FreezerManager.cleanLegacySuspendedApps(this@AutoTweakService)
             if (isServiceDestroyed) return@executeIfAlive
+            DynamicPrivacyManager.healPoisonedAppOpsIfNeeded(this@AutoTweakService)
+            if (isServiceDestroyed) return@executeIfAlive
             FreezerManager.pruneUninstalledPackages(this@AutoTweakService)
             if (isServiceDestroyed) return@executeIfAlive
             UpdateShieldManager.enforceAllShields(this@AutoTweakService)

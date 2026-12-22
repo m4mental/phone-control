@@ -27,6 +27,13 @@ object DynamicPrivacyManager {
     val OP_CLIPBOARD = listOf("READ_CLIPBOARD")
     private val ALLOWED_OP_MODES = setOf("allow", "ignore", "deny", "default", "foreground")
     private val UID_MODE_STRIP_REGEX = Regex("Uid mode:\\s*[A-Za-z0-9_]+:\\s*[a-z]+", RegexOption.IGNORE_CASE)
+    private const val PREF_POISONED_APPOPS_HEALED_V1 = "poisoned_appops_healed_v1"
+    private val RUNTIME_OP_PERMISSIONS = mapOf(
+        "CAMERA" to android.Manifest.permission.CAMERA,
+        "RECORD_AUDIO" to android.Manifest.permission.RECORD_AUDIO,
+        "FINE_LOCATION" to android.Manifest.permission.ACCESS_FINE_LOCATION,
+        "COARSE_LOCATION" to android.Manifest.permission.ACCESS_COARSE_LOCATION
+    )
 
     // Common sensitive apps: social, messaging, delivery, cab, travel, shopping
     val POPULAR_SENSITIVE_PACKAGES = setOf(
@@ -156,6 +163,36 @@ object DynamicPrivacyManager {
         return ops
     }
 
+    private fun isRuntimeOp(op: String): Boolean = RUNTIME_OP_PERMISSIONS.containsKey(op)
+
+    /**
+     * Returns the safe unlocked UID AppOps mode for a runtime-permission-backed op when the
+     * permission is actually granted, or null if the op is not granted/should not be touched.
+     * On Android 17, `cmd appops set --uid <pkg> CAMERA default` does NOT clear `Uid mode: ignore`
+     * (and leaves REVOKED_COMPAT set); restoring `foreground`/`allow` matches stock OS state.
+     */
+    private fun resolveGrantedRuntimeUidMode(context: Context, pkg: String, op: String): String? {
+        val perm = RUNTIME_OP_PERMISSIONS[op] ?: return null
+        val pm = context.packageManager
+        val granted = try {
+            pm.checkPermission(perm, pkg) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Exception) {
+            false
+        }
+        if (!granted) return null
+
+        return if (op == "FINE_LOCATION" || op == "COARSE_LOCATION") {
+            val bgGranted = try {
+                pm.checkPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION, pkg) == PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
+            if (bgGranted) "allow" else "foreground"
+        } else {
+            "foreground"
+        }
+    }
+
     private fun parseAppOpMode(rawLine: String, op: String, isUid: Boolean): String {
         if (rawLine.isBlank() || rawLine.contains("No operations", ignoreCase = true)) return "default"
         val regex = if (isUid) {
@@ -179,7 +216,13 @@ object DynamicPrivacyManager {
             if (MultitaskingManager.isProtected(pkg, context)) continue
             val qPkg = ShellUtils.shellQuote(pkg)
 
-            val opsToSnapshot = ops.filter { !prefs.contains("orig_op_${pkg}_$it") }
+            // Filter runtime ops to only those currently granted (never touch denied/missing permissions)
+            val effectiveOps = ops.filter { op ->
+                !isRuntimeOp(op) || resolveGrantedRuntimeUidMode(context, pkg, op) != null
+            }
+            if (effectiveOps.isEmpty()) continue
+
+            val opsToSnapshot = effectiveOps.filter { !prefs.contains("orig_op_${pkg}_$it") }
             if (opsToSnapshot.isNotEmpty()) {
                 val queryCmd = opsToSnapshot.joinToString("; ") { op ->
                     "printf '%s=' '$op'; cmd appops get $qPkg $op 2>/dev/null | tr '\\n' ' '; echo ''"
@@ -191,14 +234,35 @@ object DynamicPrivacyManager {
                         .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
                     for (op in opsToSnapshot) {
                         val rawLine = modeMap[op].orEmpty()
-                        editor.putString("orig_op_${pkg}_$op", parseAppOpMode(rawLine, op, isUid = false))
-                        editor.putString("orig_uid_op_${pkg}_$op", parseAppOpMode(rawLine, op, isUid = true))
+                        val pkgMode = parseAppOpMode(rawLine, op, isUid = false)
+                        val uidMode = parseAppOpMode(rawLine, op, isUid = true)
+                        val grantedRuntimeUidMode = resolveGrantedRuntimeUidMode(context, pkg, op)
+                        if (grantedRuntimeUidMode != null) {
+                            // Never poison snapshots with stale `ignore`/`default` from prior locks
+                            val safePkg = if (pkgMode == "ignore" || pkgMode == "deny") "allow" else pkgMode
+                            val safeUid = if (uidMode == "allow" || uidMode == "foreground") uidMode else grantedRuntimeUidMode
+                            editor.putString("orig_op_${pkg}_$op", safePkg)
+                            editor.putString("orig_uid_op_${pkg}_$op", safeUid)
+                        } else {
+                            // Non-runtime op: avoid persisting a stale lock as original state
+                            val safePkg = if (pkgMode == "ignore") "default" else pkgMode
+                            val safeUid = if (uidMode == "ignore") "default" else uidMode
+                            editor.putString("orig_op_${pkg}_$op", safePkg)
+                            editor.putString("orig_uid_op_${pkg}_$op", safeUid)
+                        }
                     }
                 }
             }
 
-            for (op in ops) {
-                sb.append("cmd appops set $qPkg $op ignore; cmd appops set --uid $qPkg $op ignore; ")
+            for (op in effectiveOps) {
+                val grantedRuntimeUidMode = resolveGrantedRuntimeUidMode(context, pkg, op)
+                if (grantedRuntimeUidMode != null) {
+                    // Only restrict package mode; never set `--uid ignore` on runtime-permission ops
+                    // (avoids Android 17 REVOKED_COMPAT permanent camera/mic/location lockouts).
+                    sb.append("cmd appops set $qPkg $op ignore; ")
+                } else {
+                    sb.append("cmd appops set $qPkg $op ignore; cmd appops set --uid $qPkg $op ignore; ")
+                }
             }
             currentlyLockedApps.add(pkg)
         }
@@ -208,35 +272,117 @@ object DynamicPrivacyManager {
         }
     }
 
-    private fun restoreAndUnlockOps(context: Context, pkgs: Collection<String>, ops: List<String>, sync: Boolean = false, clearLockedFlag: Boolean = true) {
-        if (pkgs.isEmpty() || ops.isEmpty()) return
+    private fun restoreAndUnlockOps(context: Context, pkgs: Collection<String>, ops: List<String>, sync: Boolean = false, clearLockedFlag: Boolean = true): Boolean {
+        if (pkgs.isEmpty() || ops.isEmpty()) return true
         val prefs = getPrefs(context)
         val editor = prefs.edit()
-        val sb = StringBuilder()
+        val pkgCommands = mutableListOf<String>()
 
         for (pkg in pkgs) {
             if (!ShellUtils.isValidPackageName(pkg)) continue
             val qPkg = ShellUtils.shellQuote(pkg)
+            val pkgSb = StringBuilder()
             for (op in ops) {
-                val savedPkgMode = prefs.getString("orig_op_${pkg}_$op", "default")?.lowercase()
-                val savedUidMode = prefs.getString("orig_uid_op_${pkg}_$op", "default")?.lowercase()
-                val safePkgMode = if (savedPkgMode != null && ALLOWED_OP_MODES.contains(savedPkgMode)) savedPkgMode else "default"
-                val safeUidMode = if (savedUidMode != null && ALLOWED_OP_MODES.contains(savedUidMode)) savedUidMode else "default"
-                sb.append("cmd appops set $qPkg $op $safePkgMode; cmd appops set --uid $qPkg $op $safeUidMode; ")
+                val savedPkgMode = prefs.getString("orig_op_${pkg}_$op", null)?.lowercase()
+                val savedUidMode = prefs.getString("orig_uid_op_${pkg}_$op", null)?.lowercase()
+                val grantedRuntimeUidMode = resolveGrantedRuntimeUidMode(context, pkg, op)
+
+                if (isRuntimeOp(op)) {
+                    if (grantedRuntimeUidMode != null) {
+                        val safePkgMode = when (savedPkgMode) {
+                            "allow", "default", "foreground" -> savedPkgMode
+                            else -> "allow"
+                        }
+                        val safeUidMode = when (savedUidMode) {
+                            "allow", "foreground" -> savedUidMode
+                            else -> grantedRuntimeUidMode
+                        }
+                        pkgSb.append("cmd appops set --uid $qPkg $op $safeUidMode; cmd appops set $qPkg $op $safePkgMode; ")
+                    }
+                    // If permission is not granted, do not touch/escalate it
+                } else {
+                    val safePkgMode = if (savedPkgMode != null && ALLOWED_OP_MODES.contains(savedPkgMode) && savedPkgMode != "ignore") savedPkgMode else "default"
+                    val safeUidMode = if (savedUidMode != null && ALLOWED_OP_MODES.contains(savedUidMode) && savedUidMode != "ignore") savedUidMode else "default"
+                    pkgSb.append("cmd appops set $qPkg $op $safePkgMode; cmd appops set --uid $qPkg $op $safeUidMode; ")
+                }
                 editor.remove("orig_op_${pkg}_$op")
                 editor.remove("orig_uid_op_${pkg}_$op")
+            }
+            if (pkgSb.isNotEmpty()) {
+                pkgCommands.add(pkgSb.toString())
             }
             if (clearLockedFlag) {
                 currentlyLockedApps.remove(pkg)
             }
         }
         editor.apply()
-        if (sb.isNotEmpty()) {
-            if (sync) {
-                ShellUtils.runAsRoot(sb.toString(), 10000)
-            } else {
-                ShellUtils.fastCmd(sb.toString())
+        if (pkgCommands.isEmpty()) return true
+
+        return if (sync) {
+            var allOk = true
+            for (chunk in pkgCommands.chunked(5)) {
+                val res = ShellUtils.runAsRoot(chunk.joinToString(""), 15000)
+                if (!res.isSuccess) allOk = false
             }
+            allOk
+        } else {
+            for (chunk in pkgCommands.chunked(5)) {
+                ShellUtils.fastCmd(chunk.joinToString(""))
+            }
+            true
+        }
+    }
+
+    /**
+     * One-time self-healing repair for devices upgraded from prior versions where
+     * `Uid mode: <OP>: ignore` (and Android 17 REVOKED_COMPAT) got poisoned into
+     * `orig_uid_op_*` / `orig_op_*` preferences and locked out Camera/Mic/Location/Clipboard.
+     */
+    fun healPoisonedAppOpsIfNeeded(context: Context) {
+        val prefs = getPrefs(context)
+        if (prefs.getBoolean(PREF_POISONED_APPOPS_HEALED_V1, false)) return
+
+        val allOps = OP_LOCATION + OP_CAMERA + OP_MIC + OP_CLIPBOARD
+        val editor = prefs.edit()
+        val pkgsFromSaved = mutableSetOf<String>()
+        for ((key, value) in prefs.all) {
+            if (key.startsWith("orig_op_") || key.startsWith("orig_uid_op_")) {
+                val strVal = (value as? String)?.lowercase()
+                if (strVal == "ignore" || (strVal == "default" && RUNTIME_OP_PERMISSIONS.keys.any { key.endsWith("_$it") })) {
+                    editor.remove(key)
+                }
+                val prefix = if (key.startsWith("orig_uid_op_")) "orig_uid_op_" else "orig_op_"
+                val remainder = key.removePrefix(prefix)
+                allOps.firstOrNull { remainder.endsWith("_$it") }?.let { op ->
+                    pkgsFromSaved.add(remainder.removeSuffix("_$op"))
+                }
+            }
+        }
+        editor.apply()
+
+        val pm = context.packageManager
+        val targets = (getGuardedPackages(context) +
+            MultitaskingManager.protectedApps +
+            MultitaskingManager.getUserWhitelist(context) +
+            pkgsFromSaved)
+            .filter { pkg ->
+                pkg != context.packageName &&
+                    ShellUtils.isValidPackageName(pkg) &&
+                    try { pm.getApplicationInfo(pkg, 0); true } catch (_: Exception) { false }
+            }
+            .toSet()
+
+        val ok = if (targets.isNotEmpty()) {
+            restoreAndUnlockOps(context, targets, allOps, sync = true, clearLockedFlag = true)
+        } else {
+            true
+        }
+
+        if (ok) {
+            Log.i(TAG, "🩺 Healed poisoned AppOps across ${targets.size} packages")
+            prefs.edit().putBoolean(PREF_POISONED_APPOPS_HEALED_V1, true).apply()
+        } else {
+            Log.w(TAG, "⚠️ Partial failure healing poisoned AppOps across ${targets.size} packages; will retry next startup")
         }
     }
 
